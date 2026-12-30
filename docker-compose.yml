@@ -1,0 +1,84 @@
+# Local 3-node Torsor Devnet over TLS 1.3 X25519MLKEM768 + Web Explorer/Faucet Portal (0 EUR)
+services:
+  torsor-seed:
+    build: .
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    command:
+      - --data-dir
+      - /data
+      - --network
+      - devnet
+      - serve
+      - --p2p-listen
+      - 0.0.0.0:18444
+      - --http-listen
+      - 0.0.0.0:8080
+      - --portal-dir
+      - /portal
+      - --enable-faucet
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:18444:18444"
+    volumes:
+      - ./apps/web-portal:/portal:ro
+      - torsor-seed-data:/data
+
+  torsor-peer-1:
+    build: .
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    depends_on:
+      - torsor-seed
+    command:
+      - --data-dir
+      - /data
+      - --network
+      - devnet
+      - serve
+      - --p2p-listen
+      - 0.0.0.0:18445
+      - --http-listen
+      - 127.0.0.1:8081
+      - --connect
+      - torsor-seed:18444
+    volumes:
+      - torsor-peer1-data:/data
+
+  torsor-peer-2:
+    build: .
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    depends_on:
+      - torsor-seed
+    command:
+      - --data-dir
+      - /data
+      - --network
+      - devnet
+      - serve
+      - --p2p-listen
+      - 0.0.0.0:18446
+      - --http-listen
+      - 127.0.0.1:8082
+      - --connect
+      - torsor-seed:18444
+    volumes:
+      - torsor-peer2-data:/data
+
+volumes:
+  torsor-seed-data:
+  torsor-peer1-data:
+  torsor-peer2-data:

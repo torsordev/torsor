@@ -1,0 +1,18 @@
+[package]
+name = "torsor-consensus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Torsor consensus validation, SHA3-384 PoW, ASERT difficulty adjustment, and atomic redb storage"
+
+[dependencies]
+torsor-crypto.workspace = true
+torsor-core.workspace = true
+redb.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

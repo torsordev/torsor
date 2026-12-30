@@ -1,0 +1,12 @@
+[package]
+name = "torsor-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "UTXO data model, canonical serialization, txid/wtxid, PQC script VM, and mempool policy for Torsor"
+
+[dependencies]
+torsor-crypto.workspace = true
+thiserror.workspace = true
+serde.workspace = true

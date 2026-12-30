@@ -1,0 +1,38 @@
+# Tor configuration for a Torsor Testnet node.
+# Debian/Ubuntu note: ensure `/etc/tor/torrc` contains `%include /etc/tor/torrc.d/*.conf`
+# (or append this directly to `/etc/tor/torrc` and comment out any duplicate default `SocksPort 9050`).
+# Reload Tor: sudo systemctl reload tor
+# Retrieve your Tor v3 P2P address once created:
+#   sudo cat /var/lib/tor/torsor-testnet-p2p/hostname
+
+# Client-only posture (never act as a relay or exit node)
+ORPort 0
+DirPort 0
+BridgeRelay 0
+ExitRelay 0
+SafeLogging 1
+ClientRejectInternalAddresses 1
+
+# Local-only SOCKS5 proxy with stream isolation per destination (used by --tor-proxy 127.0.0.1:9050)
+SocksPort 127.0.0.1:9050 IsolateDestAddr IsolateDestPort
+SocksPolicy accept 127.0.0.1
+SocksPolicy reject *
+
+# Torsor Testnet P2P Tor v3 Onion Service (TLS 1.3 X25519MLKEM768 end-to-end inside Tor)
+HiddenServiceDir /var/lib/tor/torsor-testnet-p2p/
+HiddenServiceVersion 3
+HiddenServicePort 18444 127.0.0.1:18444
+HiddenServiceMaxStreams 100
+HiddenServiceMaxStreamsCloseCircuit 1
+HiddenServiceEnableIntroDoSDefense 1
+# Uncomment on Tor >= 0.4.8 built with Equi-X PoW support for anti-DoS onion protection:
+# HiddenServicePoWDefensesEnabled 1
+
+# Optional: Expose the web explorer directly as a separate Tor v3 Onion Service
+# (Run on a dedicated node if --enable-faucet is active; do not co-locate with a private P2P seed.)
+# HiddenServiceDir /var/lib/tor/torsor-testnet-portal/
+# HiddenServiceVersion 3
+# HiddenServicePort 80 127.0.0.1:8080
+# HiddenServiceMaxStreams 100
+# HiddenServiceMaxStreamsCloseCircuit 1
+# HiddenServiceEnableIntroDoSDefense 1

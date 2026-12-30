@@ -1,0 +1,70 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/torsor-crypto",
+    "crates/torsor-core",
+    "crates/torsor-consensus",
+    "crates/torsor-p2p",
+    "crates/torsor-gateway",
+    "crates/torsor-node",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["Torsor Contributors"]
+rust-version = "1.88"
+
+[workspace.dependencies]
+torsor-crypto = { path = "crates/torsor-crypto" }
+torsor-core = { path = "crates/torsor-core" }
+torsor-consensus = { path = "crates/torsor-consensus" }
+torsor-p2p = { path = "crates/torsor-p2p" }
+torsor-gateway = { path = "crates/torsor-gateway" }
+
+fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65", "default-rng"] }
+fips205 = { version = "0.5", default-features = false, features = ["slh-dsa-sha2-192s", "default-rng"] }
+sha3 = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+subtle = "2"
+bech32 = "0.11"
+zeroize = { version = "1.8", features = ["derive"] }
+thiserror = "2"
+hex = "0.4"
+getrandom = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+redb = "2"
+clap = { version = "4", features = ["derive"] }
+argon2 = "0.5"
+aes-gcm = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+rustls = { version = "0.23", features = ["aws-lc-rs", "prefer-post-quantum"] }
+tokio-rustls = "0.26"
+rcgen = "0.14"
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors", "fs", "limit"] }
+tempfile = "3"
+
+[profile.dev.package.fips204]
+opt-level = 3
+
+[profile.dev.package.fips205]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.sha3]
+opt-level = 3
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+panic = "abort"

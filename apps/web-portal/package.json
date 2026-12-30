@@ -1,0 +1,10 @@
+{
+  "name": "torsor-web-portal",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Torsor Devnet/Testnet Block Explorer and Anti-Bot Argon2id Faucet Portal (zero external CDNs)",
+  "dependencies": {
+    "@noble/hashes": "^1.8.0"
+  }
+}

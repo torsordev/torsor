@@ -1,0 +1,33 @@
+[package]
+name = "torsor-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Torsor local node, devnet miner, and encrypted native HD PQC wallet CLI"
+
+[[bin]]
+name = "torsor-cli"
+path = "src/main.rs"
+
+[dependencies]
+torsor-crypto.workspace = true
+torsor-core.workspace = true
+torsor-consensus.workspace = true
+torsor-p2p.workspace = true
+torsor-gateway.workspace = true
+tokio.workspace = true
+clap.workspace = true
+argon2.workspace = true
+aes-gcm.workspace = true
+hkdf.workspace = true
+sha3.workspace = true
+zeroize.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,58 @@
+# Build artifacts & archives
+target/
+dist/
+Cargo.lock.bak
+**/*.rs.bk
+*.core
+*.dmp
+
+# Local vendored dependencies (keep git repo lean if publishing)
+vendor/
+apps/web-portal/node_modules/
+
+# Local data & devnet state
+*.redb
+*.redb.bak
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.log
+*.pcap
+*.pcapng
+/data/
+/devnet-data/
+
+# Secrets, private keys & wallets (never commit encrypted or plaintext wallets/keys)
+wallet.json
+*.wallet.json
+*.wallet
+*.wallet.tmp*
+.torsor-wallet-*.tmp
+*.seed
+*.mnemonic
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa*
+id_ed25519*
+.env
+.env.*
+.envrc
+
+# OS / Editor / macOS metadata files
+.DS_Store
+._*
+.AppleDouble
+.LSOverride
+.Spotlight-V100
+.Trashes
+.fseventsd
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp

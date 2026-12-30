@@ -1,0 +1,79 @@
+# Minimal automatic-HTTPS Caddy v2 alternative for a READ-ONLY Torsor Testnet Explorer (127.0.0.1:8080).
+# Copy to /etc/caddy/Caddyfile and replace testnet.example.invalid with your domain.
+#
+# WARNING: Stock Caddy does NOT ship with per-IP rate limiting. For any public node with
+# `--enable-faucet` or heavy traffic, use `nginx-torsor-gateway.conf` (or build Caddy with
+# `caddy-ratelimit` + nftables) so one client cannot saturate torsor-gateway's loopback bucket.
+
+{
+    admin off
+    log {
+        output discard
+    }
+    servers {
+        timeouts {
+            read_header 10s
+            read_body 15s
+            write 30s
+            idle 30s
+        }
+    }
+}
+
+testnet.example.invalid {
+    tls {
+        protocols tls1.3
+    }
+
+    log {
+        output discard
+    }
+
+    header {
+        Strict-Transport-Security "max-age=63072000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+
+    # Never expose local pool mining RPC over public HTTPS (case-insensitive & multi-slash safe)
+    @mining_blocked path_regexp (?i)^/+api/+v1/+mining(/|$)
+    handle @mining_blocked {
+        respond 403
+    }
+
+    # Allow 1 MiB exclusively for hex-encoded PQC transactions on /api/v1/tx; cap everything else at 64 KiB
+    @tx_submit path /api/v1/tx
+    handle @tx_submit {
+        request_body {
+            max_size 1MB
+        }
+        reverse_proxy 127.0.0.1:8080 {
+            header_up Via "1.1 torsor-proxy"
+            header_up -X-Forwarded-For
+            header_up -X-Real-IP
+            header_up -Forwarded
+            transport http {
+                dial_timeout 5s
+                response_header_timeout 30s
+            }
+        }
+    }
+
+    handle {
+        request_body {
+            max_size 64KB
+        }
+        reverse_proxy 127.0.0.1:8080 {
+            header_up Via "1.1 torsor-proxy"
+            header_up -X-Forwarded-For
+            header_up -X-Real-IP
+            header_up -Forwarded
+            transport http {
+                dial_timeout 5s
+                response_header_timeout 30s
+            }
+        }
+    }
+}

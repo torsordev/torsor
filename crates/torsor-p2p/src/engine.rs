@@ -1,0 +1,354 @@
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc;
+use torsor_consensus::{BlockAcceptStatus, ChainState};
+use torsor_core::{
+    Block, BlockHeader, CoreError, Mempool, MempoolConfig, Transaction, TxVerifyContext,
+};
+use torsor_crypto::{Hash384, Network};
+
+use crate::compact::PartiallyReconstructedBlock;
+use crate::error::Result;
+use crate::wire::{MAX_HEADERS_PER_MSG, WireMessage};
+
+pub(crate) const MAX_INBOUND_PER_IP: usize = 4;
+pub(crate) const MAX_PENDING_COMPACT_PER_PEER: usize = 8;
+pub(crate) const MAX_GLOBAL_PENDING_COMPACT_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const PENDING_COMPACT_TTL: Duration = Duration::from_secs(60);
+
+/// Shared node consensus + mempool state accessible by `torsor-p2p`, `torsor-gateway`, and `torsor-node`.
+pub struct SharedChainEngine {
+    pub chain: ChainState,
+    pub mempool: Mempool,
+    tip_generation: Arc<AtomicU64>,
+}
+
+impl SharedChainEngine {
+    pub fn new(chain: ChainState) -> Self {
+        let maturity = chain.params().coinbase_maturity;
+        let mempool = Mempool::new(MempoolConfig {
+            coinbase_maturity: maturity,
+            ..MempoolConfig::default()
+        });
+        Self {
+            chain,
+            mempool,
+            tip_generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Lock-free monotonic generation counter incremented on every `ExtendedTip` or `Reorganized`.
+    pub fn tip_generation(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.tip_generation)
+    }
+
+    pub fn network(&self) -> Network {
+        self.chain.params().network
+    }
+
+    pub fn genesis_hash(&self) -> Hash384 {
+        self.chain.params().genesis_block.block_hash()
+    }
+
+    /// Submit a transaction to the local mempool, returning `Ok(Some(txid))` if newly admitted.
+    pub fn admit_transaction(&mut self, tx: Transaction) -> Result<Option<Hash384>> {
+        let txid = tx.txid();
+        if self.mempool.get(&txid).is_some() {
+            return Ok(None);
+        }
+        let (tip_hash, height, _) = self.chain.tip_info()?;
+        let mtp = self.chain.median_time_past(&tip_hash)?;
+        let ctx = TxVerifyContext {
+            network: self.network(),
+            current_height: height.saturating_add(1),
+            block_mtp: mtp,
+            coinbase_maturity: self.chain.params().coinbase_maturity,
+        };
+        let store = self.chain.store();
+        self.mempool.insert(tx, ctx, |op| {
+            store
+                .get_utxo(op)
+                .map_err(|e| CoreError::StorageLookupFailed(e.to_string()))
+        })?;
+        Ok(Some(txid))
+    }
+
+    /// Submit a validated block to consensus, reconcile mempool, and bump `tip_generation`.
+    pub fn admit_block(&mut self, block: &Block, now: u64) -> Result<BlockAcceptStatus> {
+        let status = self.chain.submit_block(block, now)?;
+        match status {
+            BlockAcceptStatus::ExtendedTip { .. } => {
+                self.mempool.remove_confirmed(&block.transactions);
+                self.tip_generation.fetch_add(1, Ordering::Release);
+            }
+            BlockAcceptStatus::Reorganized { .. } => {
+                self.mempool.remove_confirmed(&block.transactions);
+                let store = self.chain.store();
+                self.mempool
+                    .prune_missing_utxos(|op| matches!(store.get_utxo(op), Ok(Some(_))));
+                self.tip_generation.fetch_add(1, Ordering::Release);
+            }
+            BlockAcceptStatus::StoredSideBranch { .. } => {}
+        }
+        Ok(status)
+    }
+
+    /// Build exponential block locator hashes starting from active tip down to genesis.
+    pub fn build_locator(&self) -> Result<Vec<Hash384>> {
+        let (_, tip_height, _) = self.chain.tip_info()?;
+        let mut locator = Vec::new();
+        let mut height = tip_height;
+        let mut step: u64 = 1;
+        loop {
+            if let Some(h) = self.chain.store().get_block_hash_at_height(height)? {
+                locator.push(h);
+            }
+            if height == 0 || locator.len() >= 31 {
+                break;
+            }
+            height = height.saturating_sub(step);
+            if locator.len() >= 10 {
+                step = step.saturating_mul(2);
+            }
+        }
+        let genesis = self.genesis_hash();
+        if locator.last() != Some(&genesis) {
+            locator.push(genesis);
+        }
+        Ok(locator)
+    }
+
+    /// Collect up to `MAX_HEADERS_PER_MSG` active-chain headers following the first known locator hash.
+    pub fn headers_after_locator(
+        &self,
+        locator: &[Hash384],
+        stop_hash: Hash384,
+    ) -> Result<Vec<BlockHeader>> {
+        let mut start_height: u64 = 0;
+        for hash in locator {
+            if let Some(rec) = self.chain.store().get_header(hash)?
+                && self.chain.store().get_block_hash_at_height(rec.height)? == Some(*hash)
+            {
+                start_height = rec.height.saturating_add(1);
+                break;
+            }
+        }
+
+        let (_, tip_height, _) = self.chain.tip_info()?;
+        let mut out = Vec::new();
+        let end_height =
+            tip_height.min(start_height.saturating_add(MAX_HEADERS_PER_MSG as u64 - 1));
+        for h in start_height..=end_height {
+            if let Some(hash) = self.chain.store().get_block_hash_at_height(h)?
+                && let Some(rec) = self.chain.store().get_header(&hash)?
+            {
+                out.push(rec.header);
+                if hash == stop_hash {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PeerRegistry {
+    next_id: u64,
+    peers: HashMap<u64, mpsc::Sender<WireMessage>>,
+}
+
+impl PeerRegistry {
+    pub(crate) fn register(&mut self, tx: mpsc::Sender<WireMessage>) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.peers.insert(id, tx);
+        id
+    }
+
+    pub(crate) fn unregister(&mut self, id: u64) {
+        self.peers.remove(&id);
+    }
+
+    pub(crate) fn broadcast(&self, msg: WireMessage, exclude_peer: Option<u64>) {
+        for (&id, tx) in &self.peers {
+            if Some(id) == exclude_peer {
+                continue;
+            }
+            let _ = tx.try_send(msg.clone());
+        }
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.peers.len()
+    }
+}
+
+/// Per-source-IP inbound connection limiter (IPv4 `/32`, IPv6 `/64`) exempting loopback so
+/// Tor Onion Service (`HiddenServicePort -> 127.0.0.1:18444`) and local tests remain unblocked.
+#[derive(Default)]
+pub(crate) struct InboundIpLimiter {
+    counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl InboundIpLimiter {
+    pub(crate) fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<InboundIpGuard> {
+        if ip.is_loopback() {
+            return Some(InboundIpGuard {
+                limiter: None,
+                key: ip,
+            });
+        }
+        let key = normalize_ip(ip);
+        let mut map = self.counts.lock().ok()?;
+        let entry = map.entry(key).or_insert(0);
+        if *entry >= MAX_INBOUND_PER_IP {
+            return None;
+        }
+        *entry += 1;
+        Some(InboundIpGuard {
+            limiter: Some(Arc::clone(self)),
+            key,
+        })
+    }
+}
+
+pub(crate) struct InboundIpGuard {
+    limiter: Option<Arc<InboundIpLimiter>>,
+    key: IpAddr,
+}
+
+impl Drop for InboundIpGuard {
+    fn drop(&mut self) {
+        if let Some(lim) = &self.limiter
+            && let Ok(mut map) = lim.counts.lock()
+            && let Some(c) = map.get_mut(&self.key)
+        {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(v4);
+            }
+            let s = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+    }
+}
+
+/// Per-peer pending Compact Block map tied to a global byte budget across all active peers.
+pub(crate) struct PeerCompactCache {
+    global_bytes: Arc<AtomicUsize>,
+    entries: HashMap<Hash384, (Instant, usize, PartiallyReconstructedBlock)>,
+}
+
+impl PeerCompactCache {
+    pub(crate) fn new(global_bytes: Arc<AtomicUsize>) -> Self {
+        Self {
+            global_bytes,
+            entries: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn evict_expired(&mut self, now: Instant) {
+        let mut freed: usize = 0;
+        self.entries.retain(|_, (ts, bytes, _)| {
+            if now.duration_since(*ts) < PENDING_COMPACT_TTL {
+                true
+            } else {
+                freed = freed.saturating_add(*bytes);
+                false
+            }
+        });
+        if freed > 0 {
+            self.release_bytes(freed);
+        }
+    }
+
+    pub(crate) fn insert(&mut self, hash: Hash384, partial: PartiallyReconstructedBlock) -> bool {
+        let size = partial.estimated_memory_bytes();
+        if let Some((_, old_size, _)) = self.entries.remove(&hash) {
+            self.release_bytes(old_size);
+        }
+        if self.entries.len() >= MAX_PENDING_COMPACT_PER_PEER
+            && let Some(&oldest_hash) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (ts, _, _))| *ts)
+                .map(|(k, _)| k)
+            && let Some((_, old_size, _)) = self.entries.remove(&oldest_hash)
+        {
+            self.release_bytes(old_size);
+        }
+        if !self.try_reserve_bytes(size) {
+            return false;
+        }
+        self.entries.insert(hash, (Instant::now(), size, partial));
+        true
+    }
+
+    pub(crate) fn remove(&mut self, hash: &Hash384) -> Option<PartiallyReconstructedBlock> {
+        let (_, size, partial) = self.entries.remove(hash)?;
+        self.release_bytes(size);
+        Some(partial)
+    }
+
+    fn try_reserve_bytes(&self, amount: usize) -> bool {
+        let mut current = self.global_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(amount) else {
+                return false;
+            };
+            if next > MAX_GLOBAL_PENDING_COMPACT_BYTES {
+                return false;
+            }
+            match self.global_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn release_bytes(&self, amount: usize) {
+        let mut current = self.global_bytes.load(Ordering::Acquire);
+        loop {
+            let next = current.saturating_sub(amount);
+            match self.global_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for PeerCompactCache {
+    fn drop(&mut self) {
+        let total: usize = self.entries.values().map(|(_, b, _)| *b).sum();
+        if total > 0 {
+            self.release_bytes(total);
+        }
+    }
+}

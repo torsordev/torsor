@@ -1,0 +1,64 @@
+[Unit]
+Description=Torsor Post-Quantum Testnet Node (TLS 1.3 X25519MLKEM768 + HTTP Gateway)
+After=network-online.target tor.service
+Wants=network-online.target tor.service
+
+[Service]
+Type=simple
+User=torsor
+Group=torsor
+StateDirectory=torsor-testnet
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/torsor-testnet
+
+# Fail-closed: /etc/torsor/testnet.env MUST exist so the node never silently boots without --tor-proxy.
+# Copy deploy/testnet/testnet.env.example to /etc/torsor/testnet.env before enabling this unit.
+EnvironmentFile=/etc/torsor/testnet.env
+
+# Explicit typed environment variables prevent duplicate-flag conflicts and accidental flag injection.
+# To add extra seeds, mining flags, or faucet flags, override ExecStart via `systemctl edit torsor-testnet`.
+ExecStart=/usr/local/bin/torsor-cli \
+  --network testnet \
+  --data-dir /var/lib/torsor-testnet \
+  serve \
+  --p2p-listen ${TORSOR_P2P_LISTEN} \
+  --http-listen ${TORSOR_HTTP_LISTEN} \
+  --portal-dir /opt/torsor/apps/web-portal \
+  $TORSOR_ROLE_ARGS
+
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+LimitNOFILE=65535
+TasksMax=256
+UMask=0077
+
+# Linux systemd sandboxing & least-privilege hardening
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RemoveIPC=true
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/torsor-testnet
+
+[Install]
+WantedBy=multi-user.target
