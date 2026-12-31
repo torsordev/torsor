@@ -35,10 +35,10 @@ function syncActionButtons() {
   txBtn.disabled = solving;
   if (!faucetEnabled) {
     faucetBtn.disabled = true;
-    faucetBtn.textContent = "Faucet désactivé sur ce réseau";
+    faucetBtn.textContent = "Faucet disabled on this network";
   } else {
     faucetBtn.disabled = solving;
-    faucetBtn.textContent = solving ? "Résolution en cours…" : "Résoudre Argon2id & Réclamer";
+    faucetBtn.textContent = solving ? "Solving…" : "Solve Argon2id & Claim";
   }
 }
 
@@ -62,7 +62,7 @@ async function apiJson(path, options = {}) {
     return data;
   } catch (err) {
     if (err && err.name === "AbortError") {
-      throw new Error("Délai réseau dépassé (15 s)");
+      throw new Error("Network request timed out (15s)");
     }
     throw err;
   } finally {
@@ -75,7 +75,7 @@ function solveArgon2Challenge(challenge, onProgress) {
     const worker = new Worker("./argon2.worker.js?v=2", { type: "module" });
     const timer = setTimeout(() => {
       worker.terminate();
-      reject(new Error("Délai dépassé lors de la résolution du défi Argon2id (100 s)"));
+      reject(new Error("Argon2id challenge timed out (100s)"));
     }, CHALLENGE_TIMEOUT_MS);
 
     worker.onmessage = (ev) => {
@@ -111,7 +111,7 @@ async function refreshDashboard() {
   document.getElementById("metric-height").textContent = String(status.tip_height ?? "—");
   document.getElementById("metric-bits").textContent = String(status.difficulty_bits ?? "—");
   document.getElementById("metric-mempool").textContent =
-    `${status.mempool_txs ?? 0} tx (${status.mempool_bytes ?? 0} o)`;
+    `${status.mempool_txs ?? 0} tx (${status.mempool_bytes ?? 0} B)`;
   document.getElementById("metric-peers").textContent = String(status.peer_count ?? 0);
   document.getElementById("metric-pow").textContent = `${status.current_challenge_bits ?? 0} bits`;
   document.getElementById("tip-hash-preview").textContent = `Tip: ${shortHash(status.tip_hash)}`;
@@ -129,7 +129,7 @@ function renderBlocksTable(blocks) {
     const tr = document.createElement("tr");
     const td = document.createElement("td");
     td.colSpan = 6;
-    td.textContent = "Aucun bloc trouvé.";
+    td.textContent = "No blocks found.";
     tr.appendChild(td);
     tbody.appendChild(tr);
     return;
@@ -149,11 +149,11 @@ function renderBlocksTable(blocks) {
 
     const tdTx = document.createElement("td");
     tdTx.className = "mono";
-    tdTx.textContent = b.pruned ? "élagué" : String(b.tx_count ?? 0);
+    tdTx.textContent = b.pruned ? "pruned" : String(b.tx_count ?? 0);
 
     const tdSize = document.createElement("td");
     tdSize.className = "mono";
-    tdSize.textContent = b.pruned ? "—" : `${b.size_bytes ?? 0} o`;
+    tdSize.textContent = b.pruned ? "—" : `${b.size_bytes ?? 0} B`;
 
     const tdBits = document.createElement("td");
     tdBits.className = "mono";
@@ -170,7 +170,7 @@ function renderBlocksTable(blocks) {
 
 document.getElementById("refresh-btn").addEventListener("click", () => {
   refreshDashboard().catch((e) => {
-    document.getElementById("faucet-status").textContent = `Erreur réseau : ${e.message}`;
+    document.getElementById("faucet-status").textContent = `Network error: ${e.message}`;
   });
 });
 
@@ -183,7 +183,7 @@ document.getElementById("faucet-form").addEventListener("submit", async (e) => {
 
   solving = true;
   syncActionButtons();
-  out.textContent = "1/3 Demande de défi Argon2id au nœud…";
+  out.textContent = "1/3 Requesting Argon2id challenge from node…";
 
   try {
     const challenge = await apiJson("/api/v1/challenge", {
@@ -191,14 +191,14 @@ document.getElementById("faucet-form").addEventListener("submit", async (e) => {
       body: JSON.stringify({ scope: "faucet" }),
     });
     out.textContent =
-      `2/3 Résolution Argon2id (${challenge.memory_kib} KiB, ${challenge.leading_zero_bits} bits)…`;
+      `2/3 Solving Argon2id (${challenge.memory_kib} KiB, ${challenge.leading_zero_bits} bits)…`;
 
     const solved = await solveArgon2Challenge(challenge, (p) => {
-      out.textContent = `2/3 Résolution Argon2id… ${p.attempts} essais (${p.elapsedMs} ms)`;
+      out.textContent = `2/3 Solving Argon2id… ${p.attempts} attempts (${p.elapsedMs} ms)`;
     });
 
     out.textContent =
-      `3/3 Preuve trouvée (nonce=${solved.nonce}, ${solved.elapsedMs} ms). Soumission…`;
+      `3/3 Proof found (nonce=${solved.nonce}, ${solved.elapsedMs} ms). Submitting…`;
 
     const result = await apiJson("/api/v1/faucet", {
       method: "POST",
@@ -210,10 +210,10 @@ document.getElementById("faucet-form").addEventListener("submit", async (e) => {
     });
 
     out.textContent =
-      `Bloc #${result.block_height} miné (${result.reward_tors} TORS)\nHash: ${result.block_hash}`;
+      `Block #${result.block_height} mined (${result.reward_tors} TORS)\nHash: ${result.block_hash}`;
     await refreshDashboard();
   } catch (err) {
-    out.textContent = `Refusé : ${err.message}`;
+    out.textContent = `Rejected: ${err.message}`;
   } finally {
     solving = false;
     syncActionButtons();
@@ -225,18 +225,18 @@ document.getElementById("utxo-form").addEventListener("submit", async (e) => {
   const addr = document.getElementById("utxo-addr").value.trim();
   const out = document.getElementById("utxo-result");
   if (!addr) {
-    out.textContent = "Erreur : adresse Torsor requise.";
+    out.textContent = "Error: Torsor address required.";
     return;
   }
-  out.textContent = "Interrogation du nœud…";
+  out.textContent = "Querying node…";
   try {
     const data = await apiJson(`/api/v1/address/${encodeURIComponent(addr)}/utxos`);
     const utxos = Array.isArray(data.utxos) ? data.utxos : [];
     const lines = [
-      `Réseau     : ${data.network}`,
-      `Dépensable : ${formatTors(data.spendable_qbits)} (${data.spendable_qbits} qbits)`,
-      `Immature   : ${formatTors(data.immature_qbits)} (${data.immature_qbits} qbits)`,
-      `UTXOs      : ${utxos.length}${data.truncated ? " (liste tronquée côté serveur)" : ""}`,
+      `Network   : ${data.network}`,
+      `Spendable : ${formatTors(data.spendable_qbits)} (${data.spendable_qbits} qbits)`,
+      `Immature  : ${formatTors(data.immature_qbits)} (${data.immature_qbits} qbits)`,
+      `UTXOs     : ${utxos.length}${data.truncated ? " (truncated by gateway cap)" : ""}`,
     ];
     for (const u of utxos.slice(0, 8)) {
       lines.push(
@@ -244,11 +244,11 @@ document.getElementById("utxo-form").addEventListener("submit", async (e) => {
       );
     }
     if (utxos.length > 8) {
-      lines.push(`  … (+${utxos.length - 8} UTXO supplémentaires)`);
+      lines.push(`  … (+${utxos.length - 8} more UTXOs)`);
     }
     out.textContent = lines.join("\n");
   } catch (err) {
-    out.textContent = `Erreur : ${err.message}`;
+    out.textContent = `Error: ${err.message}`;
   }
 });
 
@@ -259,20 +259,20 @@ document.getElementById("tx-form").addEventListener("submit", async (e) => {
   const txHex = document.getElementById("tx-hex").value.trim();
   const out = document.getElementById("tx-status");
   if (!/^[0-9a-fA-F]+$/.test(txHex) || txHex.length % 2 !== 0) {
-    out.textContent = "Rejeté : format hexadécimal invalide.";
+    out.textContent = "Rejected: invalid hexadecimal format.";
     return;
   }
 
   solving = true;
   syncActionButtons();
-  out.textContent = "1/3 Demande de défi Argon2id…";
+  out.textContent = "1/3 Requesting Argon2id challenge…";
   try {
     const challenge = await apiJson("/api/v1/challenge", {
       method: "POST",
       body: JSON.stringify({ scope: "tx" }),
     });
     const solved = await solveArgon2Challenge(challenge, (p) => {
-      out.textContent = `2/3 Résolution Argon2id… ${p.attempts} essais (${p.elapsedMs} ms)`;
+      out.textContent = `2/3 Solving Argon2id… ${p.attempts} attempts (${p.elapsedMs} ms)`;
     });
     const res = await apiJson("/api/v1/tx", {
       method: "POST",
@@ -282,10 +282,10 @@ document.getElementById("tx-form").addEventListener("submit", async (e) => {
         nonce: solved.nonce,
       }),
     });
-    out.textContent = `Statut: ${res.status}${res.txid ? `\ntxid: ${res.txid}` : ""}`;
+    out.textContent = `Status: ${res.status}${res.txid ? `\ntxid: ${res.txid}` : ""}`;
     await refreshDashboard();
   } catch (err) {
-    out.textContent = `Rejeté : ${err.message}`;
+    out.textContent = `Rejected: ${err.message}`;
   } finally {
     solving = false;
     syncActionButtons();
@@ -293,6 +293,6 @@ document.getElementById("tx-form").addEventListener("submit", async (e) => {
 });
 
 refreshDashboard().catch((e) => {
-  document.getElementById("network-pill").textContent = "Hors-ligne";
-  document.getElementById("faucet-status").textContent = `Nœud injoignable : ${e.message}`;
+  document.getElementById("network-pill").textContent = "Offline";
+  document.getElementById("faucet-status").textContent = `Node unreachable: ${e.message}`;
 });

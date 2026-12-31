@@ -356,9 +356,9 @@ button:disabled {
   font-size: 0.84rem;
   --label-2: "Hash";
   --label-3: "Tx";
-  --label-4: "Taille";
+  --label-4: "Size";
   --label-5: "Bits";
-  --label-6: "Horodatage";
+  --label-6: "Timestamp";
 }
 
 .blocks-table thead {

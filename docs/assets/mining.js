@@ -423,14 +423,30 @@
   });
   updateMineCommand();
 
-  // Language switcher buttons
+  // Language switcher buttons + optional ?lang=fr / ?lang=en deep link
+  function syncLangQuery(lang) {
+    const url = new URL(window.location.href);
+    if (lang === "en") {
+      url.searchParams.delete("lang");
+    } else {
+      url.searchParams.set("lang", lang);
+    }
+    history.replaceState(null, "", url.pathname + url.search + url.hash);
+  }
+
   for (const btn of document.querySelectorAll(".lang-btn")) {
     btn.addEventListener("click", () => {
       const lang = btn.dataset.lang;
       if (lang && lang !== currentLang) {
         applyLanguage(lang);
+        syncLangQuery(lang);
       }
     });
+  }
+
+  const initialLang = new URLSearchParams(window.location.search).get("lang");
+  if (initialLang && Object.prototype.hasOwnProperty.call(I18N, initialLang) && initialLang !== "en") {
+    applyLanguage(initialLang);
   }
 
   // Clipboard copy buttons with fallback

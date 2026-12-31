@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="fr">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -8,7 +8,7 @@
       http-equiv="Content-Security-Policy"
       content="default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none';"
     />
-    <title>Torsor — Explorateur Post-Quantique &amp; Faucet Anti-Bot</title>
+    <title>Torsor — Post-Quantum Explorer &amp; Anti-Bot Faucet</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
@@ -21,26 +21,26 @@
         </div>
       </div>
       <div class="header-actions">
-        <span id="network-pill" class="pill">Chargement…</span>
-        <button id="refresh-btn" type="button" class="btn-secondary">Actualiser</button>
+        <span id="network-pill" class="pill">Loading…</span>
+        <button id="refresh-btn" type="button" class="btn-secondary">Refresh</button>
       </div>
     </header>
 
     <aside class="security-banner" role="note">
-      <strong>Périmètre sécurité :</strong> ce portail Web sert à l'exploration et au faucet
-      <code>devnet</code>/<code>testnet</code>. Pour la détention de fonds <code>mainnet</code>,
-      utilisez exclusivement le portefeuille natif chiffré hors-ligne <code>torsor-cli</code>.
+      <strong>Security boundary:</strong> this web portal is intended strictly for exploration and
+      <code>devnet</code>/<code>testnet</code> faucet testing. For holding <code>mainnet</code>
+      funds, use the local offline encrypted HD wallet <code>torsor-cli</code> exclusively.
     </aside>
 
     <main class="container">
       <section aria-labelledby="telemetry-heading" class="telemetry-grid">
-        <h2 id="telemetry-heading" class="sr-only">Télémétrie du nœud</h2>
+        <h2 id="telemetry-heading" class="sr-only">Node Telemetry</h2>
         <article class="metric-card">
-          <span class="metric-label">Hauteur active</span>
+          <span class="metric-label">Active Height</span>
           <strong id="metric-height" class="metric-value mono">—</strong>
         </article>
         <article class="metric-card">
-          <span class="metric-label">Difficulté (ASERT)</span>
+          <span class="metric-label">Difficulty (ASERT)</span>
           <strong id="metric-bits" class="metric-value mono">—</strong>
         </article>
         <article class="metric-card">
@@ -48,11 +48,11 @@
           <strong id="metric-mempool" class="metric-value mono">—</strong>
         </article>
         <article class="metric-card">
-          <span class="metric-label">Pairs P2P (ML-KEM)</span>
+          <span class="metric-label">P2P Peers (ML-KEM)</span>
           <strong id="metric-peers" class="metric-value mono">—</strong>
         </article>
         <article class="metric-card">
-          <span class="metric-label">Défi Anti-Bot (Argon2id)</span>
+          <span class="metric-label">Anti-Bot PoW (Argon2id)</span>
           <strong id="metric-pow" class="metric-value mono">—</strong>
         </article>
       </section>
@@ -60,16 +60,16 @@
       <div class="two-col">
         <section class="panel" aria-labelledby="faucet-heading">
           <div class="panel-header">
-            <h2 id="faucet-heading">Faucet Devnet Anti-Bot</h2>
+            <h2 id="faucet-heading">Anti-Bot Devnet Faucet</h2>
             <span class="tag">Argon2id Web Worker</span>
           </div>
           <p class="panel-desc">
-            Réclame un bloc de récompense <code>devnet</code> directement vers une adresse
-            Bech32m <code>dtors1…</code> après résolution d'un défi mémoire <code>Argon2id</code>
-            dans le navigateur (zéro clé chaude sur le serveur).
+            Claims a freshly mined <code>devnet</code> reward block directly to a Bech32m
+            <code>dtors1…</code> address after solving a client-side memory-hard
+            <code>Argon2id</code> challenge in the browser (zero hot wallet on the server).
           </p>
           <form id="faucet-form" class="stack-form">
-            <label for="faucet-addr">Adresse Torsor destinataire (<code>dtors1…</code>)</label>
+            <label for="faucet-addr">Recipient Torsor address (<code>dtors1…</code>)</label>
             <input
               id="faucet-addr"
               name="address"
@@ -83,7 +83,7 @@
               class="mono"
             />
             <button id="faucet-submit" type="submit" class="btn-primary">
-              Résoudre Argon2id &amp; Réclamer
+              Solve Argon2id &amp; Claim
             </button>
           </form>
           <output id="faucet-status" class="status-box mono" aria-live="polite"></output>
@@ -91,15 +91,15 @@
 
         <section class="panel" aria-labelledby="utxo-heading">
           <div class="panel-header">
-            <h2 id="utxo-heading">Inspecteur d'Adresse &amp; UTXO</h2>
+            <h2 id="utxo-heading">Address &amp; UTXO Inspector</h2>
             <span class="tag">P2MR SHA3-384</span>
           </div>
           <p class="panel-desc">
-            Consultez le solde dépensable, les sorties coinbase en cours de maturation et les UTXO
-            associés à une adresse <code>tors1…</code> / <code>ttors1…</code> / <code>dtors1…</code>.
+            Inspect spendable balance, maturing coinbase outputs, and UTXOs for any
+            <code>tors1…</code> / <code>ttors1…</code> / <code>dtors1…</code> address.
           </p>
           <form id="utxo-form" class="stack-form">
-            <label for="utxo-addr">Adresse Torsor</label>
+            <label for="utxo-addr">Torsor address</label>
             <div class="inline-row">
               <input
                 id="utxo-addr"
@@ -110,10 +110,10 @@
                 maxlength="90"
                 autocomplete="off"
                 spellcheck="false"
-                placeholder="dtors1q..."
+                placeholder="ttors1q..."
                 class="mono"
               />
-              <button type="submit" class="btn-secondary">Inspecter</button>
+              <button type="submit" class="btn-secondary">Inspect</button>
             </div>
           </form>
           <output id="utxo-result" class="status-box mono" aria-live="polite"></output>
@@ -122,25 +122,25 @@
 
       <section class="panel" aria-labelledby="blocks-caption">
         <div class="panel-header">
-          <h2 id="blocks-caption">Blocs récents</h2>
+          <h2 id="blocks-caption">Recent Blocks</h2>
           <span id="tip-hash-preview" class="mono muted">—</span>
         </div>
         <div tabindex="0" role="region" aria-labelledby="blocks-caption" class="table-wrapper">
           <table class="blocks-table">
             <thead>
               <tr>
-                <th scope="col">Hauteur</th>
-                <th scope="col">Hash SHA3-384</th>
+                <th scope="col">Height</th>
+                <th scope="col">SHA3-384 Hash</th>
                 <th scope="col">Tx</th>
-                <th scope="col">Taille</th>
+                <th scope="col">Size</th>
                 <th scope="col">Bits</th>
-                <th scope="col">Horodatage (UTC)</th>
+                <th scope="col">Timestamp (UTC)</th>
               </tr>
             </thead>
             <tbody id="blocks-tbody">
               <tr>
                 <th scope="row">—</th>
-                <td colspan="5">Chargement des blocs…</td>
+                <td colspan="5">Loading blocks…</td>
               </tr>
             </tbody>
           </table>
@@ -149,15 +149,15 @@
 
       <section class="panel" aria-labelledby="tx-heading">
         <div class="panel-header">
-          <h2 id="tx-heading">Relais de Transaction Brute</h2>
+          <h2 id="tx-heading">Raw Transaction Relay</h2>
           <span class="tag">ML-DSA-65 / SLH-DSA-192s</span>
         </div>
         <p class="panel-desc">
-          Diffuse une transaction canonique signée hors-ligne par <code>torsor-cli</code> après
-          résolution du défi anti-spam <code>Argon2id</code>.
+          Broadcast a canonical transaction signed offline with <code>torsor-cli</code> after
+          solving the anti-spam <code>Argon2id</code> challenge.
         </p>
         <form id="tx-form" class="stack-form">
-          <label for="tx-hex">Transaction hexadécimale (avec Witness PQC)</label>
+          <label for="tx-hex">Canonical transaction hex (with PQC witness)</label>
           <textarea
             id="tx-hex"
             name="tx_hex"
@@ -169,7 +169,7 @@
             class="mono"
           ></textarea>
           <button id="tx-submit" type="submit" class="btn-secondary">
-            Résoudre Argon2id &amp; Diffuser
+            Solve Argon2id &amp; Broadcast
           </button>
         </form>
         <output id="tx-status" class="status-box mono" aria-live="polite"></output>
