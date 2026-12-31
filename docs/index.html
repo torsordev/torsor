@@ -1,0 +1,530 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="How to mine Torsor (TORS), a native NIST Category 3 post-quantum Proof-of-Work UTXO blockchain in Rust. Step-by-step guide for beginners and full technical reference for experts.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Mine Torsor (TORS) — Post-Quantum PoW Testnet Guide</title>
+  <link rel="stylesheet" href="./assets/mining.css">
+  <noscript>
+    <style>
+      .track-panel[hidden], .os-panel[hidden] { display: block !important; content-visibility: visible !important; }
+      .js-only { display: none !important; }
+    </style>
+  </noscript>
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden" data-i18n="skip_link">Skip to main content</a>
+  <div id="live-announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand-group">
+        <span class="brand-mark" aria-hidden="true">Q3</span>
+        <div>
+          <span class="brand-name">Torsor</span>
+          <span class="brand-ticker">TORS</span>
+        </div>
+      </div>
+
+      <nav class="header-nav" aria-label="Primary">
+        <a href="https://github.com/torsordev/torsor" target="_blank" rel="noopener noreferrer" data-i18n="nav_repo">Source code</a>
+        <a href="https://github.com/torsordev/torsor/releases/tag/v0.1.0-testnet" target="_blank" rel="noopener noreferrer" data-i18n="nav_release">v0.1.0-testnet</a>
+        <a href="https://github.com/torsordev/torsor/blob/main/docs/POOL_MINING_API.md" target="_blank" rel="noopener noreferrer" data-i18n="nav_pool">Pool RPC</a>
+        <div class="lang-switch js-only" role="group" aria-label="Language">
+          <button type="button" class="lang-btn" data-lang="en" aria-pressed="true">EN</button>
+          <button type="button" class="lang-btn" data-lang="fr" aria-pressed="false">FR</button>
+        </div>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content" class="container">
+    <section class="hero">
+      <div class="hero-copy">
+        <div class="status-pill" data-i18n="hero_status">Public Testnet active — Mainnet not launched yet (0% premine)</div>
+        <h1 data-i18n="hero_title">Mine a post-quantum Bitcoin-style chain from your CPU</h1>
+        <p class="hero-lead" data-i18n="hero_lead">
+          Torsor (TORS) is an open-source Proof-of-Work UTXO blockchain written from scratch in Rust around NIST Category 3 post-quantum cryptography: double SHA3-384, ML-DSA-65, SLH-DSA-192s vaults, and TLS 1.3 X25519MLKEM768 over Tor v3.
+        </p>
+
+        <div class="mode-switcher-wrap">
+          <p class="switcher-caption" id="track-caption" data-i18n="switcher_caption">Choose your level:</p>
+          <div class="tablist track-tablist" role="tablist" aria-labelledby="track-caption" data-tablist="track">
+            <button type="button" role="tab" id="tab-noobs" class="tab-btn" aria-selected="true" tabindex="0" data-target="panel-noobs">
+              <span class="tab-title" data-i18n="tab_noobs_title">Beginners (Noobs)</span>
+              <span class="tab-sub" data-i18n="tab_noobs_sub">Plain explanation and 5-step CPU setup</span>
+            </button>
+            <button type="button" role="tab" id="tab-expert" class="tab-btn" aria-selected="false" tabindex="-1" data-target="panel-expert">
+              <span class="tab-title" data-i18n="tab_expert_title">Experts &amp; Operators</span>
+              <span class="tab-sub" data-i18n="tab_expert_sub">Consensus specs, benchmarks, Pool RPC, VPS</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <aside class="facts-box" aria-label="Live Testnet network identifiers">
+        <h2 class="facts-title" data-i18n="facts_title">Testnet coordinates</h2>
+        <dl class="facts-list">
+          <div class="fact-item">
+            <dt data-i18n="fact_seed">Built-in Tor v3 Seed (auto-dialed)</dt>
+            <dd>
+              <code class="fact-code" id="seed-value">e2pw5n65ukxqtb7r3atjidqywypzmitj6vx47irer7iyex4zzxjiv7qd.onion:18444</code>
+              <button type="button" class="copy-inline js-only" data-copy-target="seed-value" data-i18n="btn_copy">Copy</button>
+            </dd>
+          </div>
+          <div class="fact-item">
+            <dt data-i18n="fact_sha">v0.1.0-testnet source archive SHA-256</dt>
+            <dd>
+              <code class="fact-code" id="sha-value">c45489866955eb544ea6092b7ec69c875d1c500688903ff7237c028728ad6d6a</code>
+              <button type="button" class="copy-inline js-only" data-copy-target="sha-value" data-i18n="btn_copy">Copy</button>
+            </dd>
+          </div>
+          <div class="fact-item">
+            <dt data-i18n="fact_supply">Monetary rules</dt>
+            <dd data-i18n="fact_supply_val">21,000,000 TORS cap, 50 TORS/block, 100-block maturity, 0% premine</dd>
+          </div>
+          <div class="fact-item">
+            <dt data-i18n="fact_notice">Testnet disclaimer</dt>
+            <dd data-i18n="fact_notice_val">Testnet coins (ttors1...) have zero monetary value. Mainnet launch will be announced at least 14 days in advance.</dd>
+          </div>
+        </dl>
+      </aside>
+    </section>
+
+    <div class="tracks-stage">
+      <!-- ==================== BEGINNERS (NOOBS) PANEL ==================== -->
+      <div role="tabpanel" id="panel-noobs" class="track-panel" aria-labelledby="tab-noobs">
+        <div class="panel-inner">
+          <section class="content-block">
+            <h2 data-i18n="noob_why_title">What is Torsor in plain language?</h2>
+            <p data-i18n="noob_why_p1">
+              Most cryptocurrencies today, including Bitcoin, protect wallets with 1980s–90s math that a future large-scale quantum computer could break. Rather than patching an old network, Torsor starts fresh with the new NIST-standardized post-quantum locks everywhere—from your wallet keys to the encrypted connections between nodes.
+            </p>
+            <div class="analogy-grid">
+              <div class="analogy-item">
+                <h3 data-i18n="noob_card1_t">Everyday lock (ML-DSA-65)</h3>
+                <p data-i18n="noob_card1_p">Fast post-quantum signatures for regular spending and mining payouts. Every address begins with <code>ttors1</code> on Testnet (<code>tors1</code> on Mainnet).</p>
+              </div>
+              <div class="analogy-item">
+                <h3 data-i18n="noob_card2_t">Cold-storage vault (SLH-DSA-192s)</h3>
+                <p data-i18n="noob_card2_p">A separate hash-based lock built on different math. Even if lattice cryptography ever weakened decades from now, vault savings stay safe.</p>
+              </div>
+              <div class="analogy-item">
+                <h3 data-i18n="noob_card3_t">No special hardware needed</h3>
+                <p data-i18n="noob_card3_p">Any Linux or macOS computer can mine on Testnet in 5 minutes using its regular CPU, with zero cost and zero financial risk.</p>
+              </div>
+            </div>
+          </section>
+
+          <section class="content-block">
+            <h2 data-i18n="noob_step1_title">Step 1: Install Rust and Tor</h2>
+            <p data-i18n="noob_step1_intro">
+              Because the public Testnet seed runs over Tor v3 to protect node privacy, you need two free tools installed once: <strong>Rust</strong> (to compile the program from public source) and <strong>Tor</strong> (to reach the seed).
+            </p>
+
+            <div class="os-switcher">
+              <div class="tablist os-tablist" role="tablist" aria-label="Operating system" data-tablist="os">
+                <button type="button" role="tab" id="tab-os-mac" class="os-tab-btn" aria-selected="true" tabindex="0" data-target="panel-os-mac" data-os="mac">macOS</button>
+                <button type="button" role="tab" id="tab-os-linux" class="os-tab-btn" aria-selected="false" tabindex="-1" data-target="panel-os-linux" data-os="linux">Ubuntu / Debian</button>
+                <button type="button" role="tab" id="tab-os-torbrowser" class="os-tab-btn" aria-selected="false" tabindex="-1" data-target="panel-os-torbrowser" data-os="torbrowser" data-i18n="os_torbrowser">Tor Browser shortcut</button>
+              </div>
+
+              <div class="os-stage">
+                <div role="tabpanel" id="panel-os-mac" class="os-panel" aria-labelledby="tab-os-mac">
+                  <div class="os-panel-inner">
+                    <p data-i18n="os_mac_desc">Open the Terminal app and run these two commands (installs Rust and starts Tor on port 9050):</p>
+                    <div class="code-well">
+                      <div class="code-head">
+                        <span class="code-label">macOS Terminal</span>
+                        <button type="button" class="copy-btn js-only" data-copy-target="cmd-os-mac" data-i18n="btn_copy">Copy</button>
+                      </div>
+                      <pre><code id="cmd-os-mac">curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"
+brew install tor &amp;&amp; brew services start tor</code></pre>
+                    </div>
+                  </div>
+                </div>
+
+                <div role="tabpanel" id="panel-os-linux" class="os-panel" aria-labelledby="tab-os-linux" hidden="until-found">
+                  <div class="os-panel-inner">
+                    <p data-i18n="os_linux_desc">Install Git, C build tools, Tor (port 9050), and Rust:</p>
+                    <div class="code-well">
+                      <div class="code-head">
+                        <span class="code-label">Ubuntu / Debian</span>
+                        <button type="button" class="copy-btn js-only" data-copy-target="cmd-os-linux" data-i18n="btn_copy">Copy</button>
+                      </div>
+                      <pre><code id="cmd-os-linux">sudo apt update
+sudo apt install -y git build-essential cmake pkg-config tor
+sudo systemctl enable --now tor
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"</code></pre>
+                    </div>
+                  </div>
+                </div>
+
+                <div role="tabpanel" id="panel-os-torbrowser" class="os-panel" aria-labelledby="tab-os-torbrowser" hidden="until-found">
+                  <div class="os-panel-inner">
+                    <p data-i18n="os_tb_desc">Do not want to install a background Tor daemon? Simply download and open Tor Browser and keep it running while mining. Tor Browser provides a local SOCKS5 proxy on port 9150 instead of 9050—the mining command below updates automatically when this tab is selected.</p>
+                    <div class="code-well">
+                      <div class="code-head">
+                        <span class="code-label" data-i18n="os_tb_label">Install Rust only (keep Tor Browser open)</span>
+                        <button type="button" class="copy-btn js-only" data-copy-target="cmd-os-tb" data-i18n="btn_copy">Copy</button>
+                      </div>
+                      <pre><code id="cmd-os-tb">curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"</code></pre>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="content-block">
+            <h2 data-i18n="noob_step2_title">Step 2: Download and compile torsor-cli</h2>
+            <p data-i18n="noob_step2_desc">
+              Clone the public repository and compile the release binary. The first build takes 1 to 3 minutes while Rust compiles every cryptographic library from source.
+            </p>
+            <div class="code-well">
+              <div class="code-head">
+                <span class="code-label">Build</span>
+                <button type="button" class="copy-btn js-only" data-copy-target="cmd-noob-build" data-i18n="btn_copy">Copy</button>
+              </div>
+              <pre><code id="cmd-noob-build">git clone https://github.com/torsordev/torsor.git
+cd torsor
+cargo build --release --locked --bin torsor-cli</code></pre>
+            </div>
+          </section>
+
+          <section class="content-block">
+            <h2 data-i18n="noob_step3_title">Step 3: Create your encrypted wallet and receiving address</h2>
+            <p data-i18n="noob_step3_desc">
+              Replace <code>ChooseATestPassword</code> with your own password. The first command creates an encrypted local wallet file and prints 24 recovery words; the second prints your public <code>ttors1...</code> payout address.
+            </p>
+            <div class="code-well">
+              <div class="code-head">
+                <span class="code-label">Wallet init &amp; address</span>
+                <button type="button" class="copy-btn js-only" data-copy-target="cmd-noob-wallet" data-i18n="btn_copy">Copy</button>
+              </div>
+              <pre><code id="cmd-noob-wallet">umask 0077
+printf 'ChooseATestPassword\n' | ./target/release/torsor-cli --network testnet --wallet ./my-testnet.json --passphrase-stdin wallet init
+printf 'ChooseATestPassword\n' | ./target/release/torsor-cli --network testnet --wallet ./my-testnet.json --passphrase-stdin wallet new-address</code></pre>
+            </div>
+            <p class="field-note" data-i18n="noob_vault_note">
+              Want a hash-based cold-storage vault address (SLH-DSA-192s)? Append <code>--vault</code> to the <code>wallet new-address</code> command.
+            </p>
+          </section>
+
+          <section class="content-block">
+            <h2 data-i18n="noob_step4_title">Step 4: Start your node and mine blocks</h2>
+            <p data-i18n="noob_step4_desc">
+              Paste your <code>ttors1...</code> address below to build your exact command locally (nothing leaves your browser). Your node automatically dials the built-in Tor v3 seed.
+            </p>
+
+            <div class="builder-bar js-only">
+              <div class="builder-field">
+                <label for="input-addr" data-i18n="builder_addr_label">Your ttors1... payout address</label>
+                <span id="input-addr-hint" class="field-hint" data-i18n="builder_addr_hint">90-character Testnet address printed in Step 3</span>
+                <input id="input-addr" type="text" spellcheck="false" autocomplete="off" aria-describedby="input-addr-hint" placeholder="ttors1q...">
+              </div>
+              <div class="builder-field builder-small">
+                <label for="input-threads" data-i18n="builder_threads_label">CPU threads</label>
+                <span id="input-threads-hint" class="field-hint" data-i18n="builder_threads_hint">1 = quiet, 2–4 = faster</span>
+                <input id="input-threads" type="number" min="1" max="64" value="2" aria-describedby="input-threads-hint">
+              </div>
+              <div class="builder-field builder-small">
+                <label for="input-port" data-i18n="builder_port_label">Tor SOCKS5 port</label>
+                <span id="input-port-hint" class="field-hint" data-i18n="builder_port_hint">9050 daemon / 9150 Tor Browser</span>
+                <input id="input-port" type="number" min="1" max="65535" value="9050" aria-describedby="input-port-hint">
+              </div>
+            </div>
+
+            <div class="code-well">
+              <div class="code-head">
+                <span class="code-label" data-i18n="noob_mine_label">Start node + CPU miner</span>
+                <button type="button" class="copy-btn js-only" data-copy-target="cmd-noob-mine" data-i18n="btn_copy">Copy</button>
+              </div>
+              <pre><code id="cmd-noob-mine">./target/release/torsor-cli \
+  --network testnet \
+  --data-dir ./testnet-data \
+  serve \
+  --tor-proxy 127.0.0.1:9050 \
+  --portal-dir ./apps/web-portal \
+  --mine-to ttors1&lt;PASTE_YOUR_ADDRESS&gt; \
+  --mine-threads 2</code></pre>
+            </div>
+            <p class="field-note" data-i18n="noob_stop_note">
+              Leave this terminal open while mining. Press <code>Ctrl + C</code> at any time to stop cleanly without losing blocks or wallet data.
+            </p>
+          </section>
+
+          <section class="content-block">
+            <h2 data-i18n="noob_step5_title">Step 5: Watch your blocks and check your balance</h2>
+            <ol class="step-list">
+              <li data-i18n="noob_watch_1">Open <code>http://127.0.0.1:8080</code> in your browser to see live block height, P2P ML-KEM peer count, and paste your <code>ttors1...</code> address into the UTXO inspector.</li>
+              <li data-i18n="noob_watch_2">Wait 10 to 20 seconds for the first Tor v3 circuit: peer count moves from <code>0</code> to <code>1</code> or more and mined blocks sync across the network.</li>
+              <li data-i18n="noob_watch_3">Check your wallet balance from a second terminal without stopping the miner:</li>
+            </ol>
+            <div class="code-well">
+              <div class="code-head">
+                <span class="code-label">Live wallet balance</span>
+                <button type="button" class="copy-btn js-only" data-copy-target="cmd-noob-bal" data-i18n="btn_copy">Copy</button>
+              </div>
+              <pre><code id="cmd-noob-bal">printf 'ChooseATestPassword\n' | ./target/release/torsor-cli \
+  --network testnet \
+  --wallet ./my-testnet.json \
+  --node-url http://127.0.0.1:8080 \
+  --passphrase-stdin \
+  wallet balance</code></pre>
+            </div>
+            <p class="field-note" data-i18n="noob_maturity_note">
+              Just like Bitcoin, each mined block reward (50 TORS) stays <strong>immature</strong> for 100 subsequent blocks before becoming <strong>spendable</strong>.
+            </p>
+          </section>
+
+          <section class="content-block accordion" aria-labelledby="faq-heading">
+            <h2 id="faq-heading" data-i18n="faq_title">Troubleshooting &amp; beginner FAQ</h2>
+            <details>
+              <summary data-i18n="faq1_q">Peer count stays at 0—what should I check?</summary>
+              <div class="details-body">
+                <p data-i18n="faq1_a">Wait 20–30 seconds for the first Tor v3 onion circuit to establish. If it stays at 0, verify Tor is running (<code>brew services list</code> on macOS, <code>systemctl status tor</code> on Linux), or open Tor Browser and switch the proxy port from <code>9050</code> to <code>9150</code>.</p>
+              </div>
+            </details>
+            <details>
+              <summary data-i18n="faq2_q">My balance shows immature coins and 0 spendable</summary>
+              <div class="details-body">
+                <p data-i18n="faq2_a">This is expected consensus behavior. Coinbase rewards require 100 confirmation blocks on top of your mined block before they unlock for spending.</p>
+              </div>
+            </details>
+            <details>
+              <summary data-i18n="faq3_q">Build fails with missing cmake or C compiler errors</summary>
+              <div class="details-body">
+                <p data-i18n="faq3_a">On Ubuntu/Debian run <code>sudo apt install -y build-essential cmake pkg-config</code>. On macOS install Command Line Tools with <code>xcode-select --install</code>.</p>
+              </div>
+            </details>
+            <details>
+              <summary data-i18n="faq4_q">How do I check my balance if I mined more than 1,000 blocks?</summary>
+              <div class="details-body">
+                <p data-i18n="faq4_a">The HTTP gateway intentionally caps JSON UTXO queries at 1,000 items to prevent memory abuse. Stop the miner with <code>Ctrl + C</code> and run <code>wallet balance</code> against your local database with <code>--data-dir ./testnet-data</code> (omitting <code>--node-url</code>).</p>
+              </div>
+            </details>
+            <details>
+              <summary data-i18n="faq5_q">How do I recover my wallet if I lose the JSON file?</summary>
+              <div class="details-body">
+                <p data-i18n="faq5_a">Save your 24 recovery words into a temporary file with <code>chmod 600 words.txt</code>, run <code>torsor-cli --network testnet --wallet ./restored.json --node-url http://127.0.0.1:8080 --passphrase-stdin wallet restore --words-file ./words.txt --scan</code>, then securely delete <code>words.txt</code>.</p>
+              </div>
+            </details>
+          </section>
+        </div>
+      </div>
+
+      <!-- ==================== EXPERTS & OPERATORS PANEL ==================== -->
+      <div role="tabpanel" id="panel-expert" class="track-panel" aria-labelledby="tab-expert" hidden="until-found">
+        <div class="panel-inner">
+          <section class="content-block">
+            <h2 data-i18n="exp_fast_title">Fast-path build, solo mining &amp; benchmark</h2>
+            <p data-i18n="exp_fast_desc">
+              All workspace crates compile deterministically with <code>--locked</code>. Built-in Testnet Tor v3 seed is dialed automatically by <code>default_seed_peers(Network::Testnet)</code> whenever <code>--tor-proxy</code> is set; pass repeatable <code>--connect</code> flags for additional clearnet or onion peers.
+            </p>
+            <div class="code-well">
+              <div class="code-head">
+                <span class="code-label">Build, benchmark &amp; solo mine</span>
+                <button type="button" class="copy-btn js-only" data-copy-target="cmd-exp-fast" data-i18n="btn_copy">Copy</button>
+              </div>
+              <pre><code id="cmd-exp-fast">git clone https://github.com/torsordev/torsor.git &amp;&amp; cd torsor
+cargo build --release --locked --bin torsor-cli
+
+# Single-thread PQC verification &amp; SHA3-384 PoW calibration
+cargo run --release --locked --example bench_pqc -p torsor-crypto
+
+# Offline wallet + solo CPU miner (lock-free tip_generation preemption)
+umask 0077
+read -rs -p "Wallet passphrase: " TORSOR_PASS; echo
+printf '%s\n' "$TORSOR_PASS" | ./target/release/torsor-cli --network testnet --wallet ./w.json --passphrase-stdin wallet init
+ADDR=$(printf '%s\n' "$TORSOR_PASS" | ./target/release/torsor-cli --network testnet --wallet ./w.json --passphrase-stdin wallet new-address | awk '{print $1}')
+unset TORSOR_PASS
+
+./target/release/torsor-cli --network testnet --data-dir ./testnet-data serve \
+  --p2p-listen 127.0.0.1:18444 \
+  --http-listen 127.0.0.1:8080 \
+  --tor-proxy 127.0.0.1:9050 \
+  --mine-to "$ADDR" \
+  --mine-threads "$(nproc 2&gt;/dev/null || sysctl -n hw.ncpu)"</code></pre>
+            </div>
+          </section>
+
+          <section class="content-block">
+            <h2 data-i18n="exp_spec_title">Consensus &amp; cryptographic parameters</h2>
+            <div tabindex="0" role="region" aria-labelledby="spec-table-caption" class="table-wrapper">
+              <table class="data-table spec-table">
+                <caption id="spec-table-caption" data-i18n="spec_caption">Torsor homogeneous NIST Category 3 protocol specification</caption>
+                <thead>
+                  <tr>
+                    <th scope="col" data-i18n="col_param">Parameter</th>
+                    <th scope="col" data-i18n="col_spec">Specification</th>
+                    <th scope="col" data-i18n="col_notes">Consensus / DoS notes</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row">Proof-of-Work</th>
+                    <td>Double <code>SHA3-384</code> (FIPS 202)</td>
+                    <td data-i18n="spec_pow_n">Full 384-bit target, zero truncation, 168-byte header (LE 8-byte nonce at bytes 160..168). GPU/ASIC-friendly per ADR-0002.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Difficulty (DAA)</th>
+                    <td>448-bit integer ASERT</td>
+                    <td data-i18n="spec_daa_n">Per-block adjustment, 600s target spacing, 2-day half-life, lossless fixed-point arithmetic.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Supply &amp; emission</th>
+                    <td><code>21,000,000 TORS</code></td>
+                    <td data-i18n="spec_sup_n">1 TORS = 10^8 qbits, 50 TORS initial reward, 210,000-block halving, 100-block coinbase maturity, 0% premine.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Everyday signatures</th>
+                    <td><code>ML-DSA-65</code> (FIPS 204)</td>
+                    <td data-i18n="spec_ml_n">pk = 1,952 B, sig = 3,309 B, sigop cost = 1. Network + sighash domain context <code>TORS:&lt;net&gt;:&lt;sighash&gt;</code>.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Vault signatures</th>
+                    <td><code>SLH-DSA-SHA2-192s</code> (FIPS 205)</td>
+                    <td data-i18n="spec_slh_n">pk = 48 B, sig = 16,224 B, sigop cost = 40. Stateless hash-based hedge against future lattice breaks.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Block &amp; CPU caps</th>
+                    <td><code>8,000,000 B</code> / <code>4,000 sigops</code></td>
+                    <td data-i18n="spec_cap_n">Max 100 SLH-DSA spends/block, enforced statically before UTXO lookup or signature verification.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Addresses</th>
+                    <td>Bech32m P2MR (<code>SHA3-384</code>)</td>
+                    <td data-i18n="spec_addr_n"><code>tors1...</code> (89 chars), <code>ttors1...</code> / <code>dtors1...</code> (90 chars, all &lt;= 90 BIP-350 bound). Pubkey revealed only at spend time.</td>
+                  </tr>
+                  <tr>
+                    <th scope="row">P2P transport</th>
+                    <td>TLS 1.3 <code>X25519MLKEM768</code></td>
+                    <td data-i18n="spec_p2p_n">FIPS 203 hybrid mandatory (classical downgrade rejected), Compact Blocks, netgroup-bucketed GetAddr/Addr, Tor v3 SOCKS5.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="content-block">
+            <h2 data-i18n="exp_bench_title">Measured release benchmarks (single-thread)</h2>
+            <p data-i18n="exp_bench_desc">
+              Run <code>cargo run --release --example bench_pqc -p torsor-crypto</code> and report non-SHA-NI x86_64 or RISC-V timings on GitHub Issues before Mainnet consensus freeze.
+            </p>
+            <div tabindex="0" role="region" aria-labelledby="bench-table-caption" class="table-wrapper">
+              <table class="data-table bench-table">
+                <caption id="bench-table-caption" data-i18n="bench_caption">Single-thread --release verification and hashing benchmarks</caption>
+                <thead>
+                  <tr>
+                    <th scope="col" data-i18n="col_prim">Primitive</th>
+                    <th scope="col">ARMv8 (SHA2-accel)</th>
+                    <th scope="col">x86_64 non-SHA-NI (Xeon Gold 6152)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row"><code>double_sha3_384</code> (168 B)</th>
+                    <td><code>1.10 us</code> (~912 kH/s / thread)</td>
+                    <td><code>1.94 us</code> (~516 kH/s / thread)</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>ML-DSA-65</code> verify (med / p95)</th>
+                    <td><code>107.4 us</code> / <code>125.4 us</code></td>
+                    <td><code>263.8 us</code> / <code>308.0 us</code></td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>SLH-DSA-192s</code> verify (med / p95)</th>
+                    <td><code>1,116.0 us</code> / <code>1,216.6 us</code> (10.39x)</td>
+                    <td><code>3,145.5 us</code> / <code>3,642.7 us</code> (11.93x)</td>
+                  </tr>
+                  <tr>
+                    <th scope="row" data-i18n="bench_wc">Worst-case 100-vault block</th>
+                    <td><code>111.6 ms</code> med / <code>121.7 ms</code> p95</td>
+                    <td><code>314.5 ms</code> med / <code>364.3 ms</code> p95</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="content-block">
+            <h2 data-i18n="exp_pool_title">Pool Mining RPC (Stratum integration)</h2>
+            <p data-i18n="exp_pool_desc">
+              Pool operators can enable loopback-only block template &amp; submission endpoints via <code>--enable-mining-rpc</code>. The node refuses to start if combined with non-loopback <code>--http-listen</code>, <code>--portal-dir</code>, or <code>--enable-faucet</code>, and rejects requests carrying proxy headers (<code>X-Forwarded-*</code>, <code>Via</code>, <code>Forwarded</code>).
+            </p>
+            <div class="code-well">
+              <div class="code-head">
+                <span class="code-label">Dedicated local pool daemon + RPC calls</span>
+                <button type="button" class="copy-btn js-only" data-copy-target="cmd-exp-pool" data-i18n="btn_copy">Copy</button>
+              </div>
+              <pre><code id="cmd-exp-pool"># 1. Run isolated local pool node (no --portal-dir, no --enable-faucet)
+./target/release/torsor-cli --network testnet --data-dir ./pool-data serve \
+  --p2p-listen 127.0.0.1:18444 \
+  --http-listen 127.0.0.1:8085 \
+  --tor-proxy 127.0.0.1:9050 \
+  --enable-mining-rpc
+
+# 2. Fetch consensus-valid block template (returns 168-byte header_hex, 384-bit target_hex, block_hex)
+curl -sf -X POST http://127.0.0.1:8085/api/v1/mining/template \
+  -H 'Content-Type: application/json' \
+  -d '{"payout_address":"ttors1..."}'
+
+# 3. Submit solved canonical block (validated &amp; broadcast as Compact Block)
+curl -sf -X POST http://127.0.0.1:8085/api/v1/mining/submit \
+  -H 'Content-Type: application/json' \
+  -d '{"block_hex":"&lt;SOLVED_CANONICAL_BLOCK_HEX&gt;"}'</code></pre>
+            </div>
+            <p class="field-note">
+              <span data-i18n="exp_pool_note">Important for Stratum coinbase builders: Torsor's witness_root commits to the actual coinbase wtxid (NOT a zeroed 48-byte placeholder). Full JSON schema:</span>
+              <a href="https://github.com/torsordev/torsor/blob/main/docs/POOL_MINING_API.md" target="_blank" rel="noopener noreferrer">docs/POOL_MINING_API.md</a>.
+            </p>
+          </section>
+
+          <section class="content-block">
+            <h2 data-i18n="exp_vps_title">Hardened community seed (Linux + Tor v3 + BPF loopback jail)</h2>
+            <p data-i18n="exp_vps_desc">
+              Turnkey systemd, Tor v3 Equi-X PoW, Nginx TLS 1.3, and Caddy templates ship in <code>deploy/testnet/</code>. Never store wallet files or 24-word mnemonics on a VPS—pass only a public <code>ttors1...</code> address derived offline if enabling mining. For Tor-only seeds, lock the node process at the kernel cgroup level so clearnet packets are physically blocked:
+            </p>
+            <div class="code-well">
+              <div class="code-head">
+                <span class="code-label">/etc/systemd/system/torsor-testnet.service.d/10-hardening.conf</span>
+                <button type="button" class="copy-btn js-only" data-copy-target="cmd-exp-systemd" data-i18n="btn_copy">Copy</button>
+              </div>
+              <pre><code id="cmd-exp-systemd">[Service]
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @module @reboot @swap @clock @raw-io @debug @cpu-emulation @obsolete
+DevicePolicy=closed
+RestrictRealtime=true</code></pre>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p data-i18n="footer_copy">
+        Torsor (TORS) — Open-source NIST Category 3 post-quantum UTXO protocol. Zero analytics, zero cookies, zero external CDNs.
+      </p>
+      <div class="footer-links">
+        <a href="https://github.com/torsordev/torsor" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/torsordev/torsor/tree/main/docs/adr" target="_blank" rel="noopener noreferrer">ADRs</a>
+        <a href="https://github.com/torsordev/torsor/blob/main/docs/TEST_HISTORY.md" target="_blank" rel="noopener noreferrer" data-i18n="footer_tests">Test history</a>
+        <a href="https://github.com/torsordev/torsor/tree/main/deploy/testnet" target="_blank" rel="noopener noreferrer" data-i18n="footer_deploy">Deploy kit</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./assets/mining.js" defer></script>
+</body>
+</html>
