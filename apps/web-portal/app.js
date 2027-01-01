@@ -9,6 +9,7 @@ let solving = false;
 function formatTors(qbits) {
   try {
     const n = BigInt(qbits);
+    if (n < 0n) return "—";
     const whole = n / QBITS_PER_TORS;
     const frac = (n % QBITS_PER_TORS).toString().padStart(8, "0");
     return `${whole}.${frac} TORS`;
@@ -232,19 +233,23 @@ document.getElementById("utxo-form").addEventListener("submit", async (e) => {
   try {
     const data = await apiJson(`/api/v1/address/${encodeURIComponent(addr)}/utxos`);
     const utxos = Array.isArray(data.utxos) ? data.utxos : [];
+    const totalUtxos = Number.isSafeInteger(data.total_utxo_count) && data.total_utxo_count >= 0
+      ? data.total_utxo_count
+      : utxos.length;
     const lines = [
-      `Network   : ${data.network}`,
+      `Network   : ${String(data.network ?? "").replace(/[\r\n]/g, " ")}`,
       `Spendable : ${formatTors(data.spendable_qbits)} (${data.spendable_qbits} qbits)`,
       `Immature  : ${formatTors(data.immature_qbits)} (${data.immature_qbits} qbits)`,
-      `UTXOs     : ${utxos.length}${data.truncated ? " (truncated by gateway cap)" : ""}`,
+      `UTXOs     : ${totalUtxos}${data.truncated ? ` (showing first ${utxos.length} of ${totalUtxos})` : ""}`,
     ];
     for (const u of utxos.slice(0, 8)) {
       lines.push(
         `  - ${shortHash(u.txid)}:${u.vout} | ${formatTors(u.value_qbits)} | h=${u.height} | ${u.mature ? "mature" : "immature"}`,
       );
     }
-    if (utxos.length > 8) {
-      lines.push(`  … (+${utxos.length - 8} more UTXOs)`);
+    const shown = Math.min(utxos.length, 8);
+    if (totalUtxos > shown) {
+      lines.push(`  … (+${totalUtxos - shown} more UTXOs)`);
     }
     out.textContent = lines.join("\n");
   } catch (err) {

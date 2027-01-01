@@ -31,7 +31,7 @@
 
       <nav class="header-nav" aria-label="Primary">
         <a href="https://github.com/torsordev/torsor" target="_blank" rel="noopener noreferrer" data-i18n="nav_repo">Source code</a>
-        <a href="https://github.com/torsordev/torsor/releases/tag/v0.1.0-testnet" target="_blank" rel="noopener noreferrer" data-i18n="nav_release">v0.1.0-testnet</a>
+        <a href="https://github.com/torsordev/torsor/releases/tag/v0.1.1-testnet" target="_blank" rel="noopener noreferrer" data-i18n="nav_release">v0.1.1-testnet</a>
         <a href="https://github.com/torsordev/torsor/blob/main/docs/POOL_MINING_API.md" target="_blank" rel="noopener noreferrer" data-i18n="nav_pool">Pool RPC</a>
         <div class="lang-switch js-only" role="group" aria-label="Language">
           <button type="button" class="lang-btn" data-lang="en" aria-pressed="true">EN</button>
@@ -76,9 +76,9 @@
             </dd>
           </div>
           <div class="fact-item">
-            <dt data-i18n="fact_sha">v0.1.0-testnet source archive SHA-256</dt>
+            <dt data-i18n="fact_sha">v0.1.1-testnet source archive SHA-256</dt>
             <dd>
-              <code class="fact-code" id="sha-value">c45489866955eb544ea6092b7ec69c875d1c500688903ff7237c028728ad6d6a</code>
+              <code class="fact-code" id="sha-value">d8ceebfbe311693842681d5eb5648927d1936eee17f9db31857dc0d915edab71</code>
               <button type="button" class="copy-inline js-only" data-copy-target="sha-value" data-i18n="btn_copy">Copy</button>
             </dd>
           </div>
@@ -265,14 +265,15 @@ printf 'ChooseATestPassword\n' | ./target/release/torsor-cli --network testnet -
             <ol class="step-list">
               <li data-i18n="noob_watch_1">Open <code>http://127.0.0.1:8080</code> in your browser to see live block height, P2P ML-KEM peer count, and paste your <code>ttors1...</code> address into the UTXO inspector.</li>
               <li data-i18n="noob_watch_2">Wait 10 to 20 seconds for the first Tor v3 circuit: peer count moves from <code>0</code> to <code>1</code> or more and mined blocks sync across the network.</li>
-              <li data-i18n="noob_watch_3">Check your wallet balance from a second terminal without stopping the miner:</li>
+              <li data-i18n="noob_watch_3">Check your wallet balance from a second terminal (inside the <code>torsor</code> folder) without stopping the miner:</li>
             </ol>
             <div class="code-well">
               <div class="code-head">
                 <span class="code-label">Live wallet balance</span>
                 <button type="button" class="copy-btn js-only" data-copy-target="cmd-noob-bal" data-i18n="btn_copy">Copy</button>
               </div>
-              <pre><code id="cmd-noob-bal">printf 'ChooseATestPassword\n' | ./target/release/torsor-cli \
+              <pre><code id="cmd-noob-bal">cd torsor
+printf 'ChooseATestPassword\n' | ./target/release/torsor-cli \
   --network testnet \
   --wallet ./my-testnet.json \
   --node-url http://127.0.0.1:8080 \
@@ -307,7 +308,7 @@ printf 'ChooseATestPassword\n' | ./target/release/torsor-cli --network testnet -
             <details>
               <summary data-i18n="faq4_q">How do I check my balance if I mined more than 1,000 blocks?</summary>
               <div class="details-body">
-                <p data-i18n="faq4_a">The HTTP gateway intentionally caps JSON UTXO queries at 1,000 items to prevent memory abuse. Stop the miner with <code>Ctrl + C</code> and run <code>wallet balance</code> against your local database with <code>--data-dir ./testnet-data</code> (omitting <code>--node-url</code>).</p>
+                <p data-i18n="faq4_a">Live <code>wallet balance --node-url http://127.0.0.1:8080</code> computes exact untruncated totals in O(1) memory even past 1,000 mined blocks. For full offline UTXO inspection or recovery scans over 1,000+ UTXOs, stop the miner with <code>Ctrl + C</code> and pass <code>--data-dir ./testnet-data</code> instead of <code>--node-url</code>.</p>
               </div>
             </details>
             <details>

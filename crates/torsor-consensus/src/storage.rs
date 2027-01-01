@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -50,19 +51,33 @@ pub struct UtxoDelta {
     pub insert: Vec<(OutPoint, UtxoEntry)>,
 }
 
+/// Bounded UTXO scan page carrying exact untruncated totals (computed in O(1) memory)
+/// alongside up to `limit` individual UTXO entries.
+#[derive(Debug, Clone)]
+pub struct UtxoScanPage {
+    pub utxos: Vec<(OutPoint, UtxoEntry)>,
+    pub total_utxo_count: u64,
+    pub spendable_qbits: u64,
+    pub immature_qbits: u64,
+    pub truncated: bool,
+}
+
 fn storage_err<E: core::fmt::Display>(e: E) -> ConsensusError {
     ConsensusError::Storage(e.to_string())
 }
 
 /// Atomic embedded `redb` persistence for Torsor headers, blocks, UTXO set, undo data, and pruning.
+/// Cloning a `ChainStore` cheaply shares the underlying `Arc<redb::Database>` handle so read-only
+/// MVCC queries (e.g. HTTP UTXO scans) run lock-free outside the consensus write mutex.
+#[derive(Clone)]
 pub struct ChainStore {
-    db: Database,
+    db: Arc<Database>,
 }
 
 impl ChainStore {
     /// Open or create the `redb` database at `path` and ensure all tables exist.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let db = Database::create(path).map_err(storage_err)?;
+        let db = Arc::new(Database::create(path).map_err(storage_err)?);
         let write_txn = db.begin_write().map_err(storage_err)?;
         {
             let _ = write_txn.open_table(HEADERS_TABLE).map_err(storage_err)?;
@@ -230,6 +245,54 @@ impl ChainStore {
             }
         }
         Ok(results)
+    }
+
+    /// Single-pass atomic MVCC snapshot reading `(tip_hash, tip_height)` and scanning `UTXOS_TABLE`
+    /// inside ONE `redb` read transaction, returning up to `limit` concrete UTXOs plus exact
+    /// O(1)-memory untruncated totals with zero torn-snapshot skew and zero write-mutex contention.
+    pub fn scan_utxos_at_tip_for_scripts_with_totals(
+        &self,
+        targets: &std::collections::HashSet<Hash384>,
+        coinbase_maturity: u64,
+        limit: usize,
+    ) -> Result<(Hash384, u64, UtxoScanPage)> {
+        let read_txn = self.db.begin_read().map_err(storage_err)?;
+        let meta = read_txn.open_table(META_TABLE).map_err(storage_err)?;
+        let hash_guard = meta
+            .get(META_TIP_HASH)
+            .map_err(storage_err)?
+            .ok_or_else(|| ConsensusError::Storage("uninitialized chain tip".into()))?;
+        let height_guard = meta
+            .get(META_TIP_HEIGHT)
+            .map_err(storage_err)?
+            .ok_or_else(|| ConsensusError::Storage("uninitialized chain tip height".into()))?;
+        let tip_hash = Hash384::from_slice(hash_guard.value()).map_err(storage_err)?;
+        let height_bytes: [u8; 8] = height_guard
+            .value()
+            .try_into()
+            .map_err(|_| ConsensusError::Storage("corrupt tip_height".into()))?;
+        let tip_height = u64::from_le_bytes(height_bytes);
+        drop(hash_guard);
+        drop(height_guard);
+        drop(meta);
+
+        let page =
+            scan_utxos_in_read_txn(&read_txn, targets, tip_height, coinbase_maturity, limit)?;
+        Ok((tip_hash, tip_height, page))
+    }
+
+    /// Single-pass UTXO table scan returning up to `limit` concrete UTXOs while accumulating
+    /// exact untruncated balance totals (`total_utxo_count`, `spendable_qbits`, `immature_qbits`)
+    /// in O(1) memory regardless of how many UTXOs match `targets`.
+    pub fn scan_utxos_for_scripts_with_totals(
+        &self,
+        targets: &std::collections::HashSet<Hash384>,
+        tip_height: u64,
+        coinbase_maturity: u64,
+        limit: usize,
+    ) -> Result<UtxoScanPage> {
+        let read_txn = self.db.begin_read().map_err(storage_err)?;
+        scan_utxos_in_read_txn(&read_txn, targets, tip_height, coinbase_maturity, limit)
     }
 
     /// List all currently unspent UTXOs matching a single `script_hash`.
@@ -440,6 +503,65 @@ impl ChainStore {
         write_txn.commit().map_err(storage_err)?;
         Ok(pruned_count)
     }
+}
+
+fn scan_utxos_in_read_txn(
+    read_txn: &redb::ReadTransaction,
+    targets: &std::collections::HashSet<Hash384>,
+    tip_height: u64,
+    coinbase_maturity: u64,
+    limit: usize,
+) -> Result<UtxoScanPage> {
+    if targets.is_empty() {
+        return Ok(UtxoScanPage {
+            utxos: Vec::new(),
+            total_utxo_count: 0,
+            spendable_qbits: 0,
+            immature_qbits: 0,
+            truncated: false,
+        });
+    }
+    let utxos_tbl = read_txn.open_table(UTXOS_TABLE).map_err(storage_err)?;
+    let mut results = Vec::with_capacity(limit.min(1_024));
+    let mut total_utxo_count: u64 = 0;
+    let mut spendable_qbits: u64 = 0;
+    let mut immature_qbits: u64 = 0;
+    let mut truncated = false;
+
+    for item in utxos_tbl.iter().map_err(storage_err)? {
+        let (k, v) = item.map_err(storage_err)?;
+        let entry: UtxoEntry = serde_json::from_slice(v.value()).map_err(storage_err)?;
+        if !targets.contains(&entry.output.script_hash) {
+            continue;
+        }
+        total_utxo_count = total_utxo_count
+            .checked_add(1)
+            .ok_or_else(|| ConsensusError::Storage("utxo count overflow".into()))?;
+        let mature =
+            !entry.is_coinbase || tip_height >= entry.height.saturating_add(coinbase_maturity);
+        if mature {
+            spendable_qbits = spendable_qbits
+                .checked_add(entry.output.value)
+                .ok_or_else(|| ConsensusError::Storage("spendable balance overflow".into()))?;
+        } else {
+            immature_qbits = immature_qbits
+                .checked_add(entry.output.value)
+                .ok_or_else(|| ConsensusError::Storage("immature balance overflow".into()))?;
+        }
+        if results.len() < limit {
+            let outpoint = decode_outpoint_key(k.value())?;
+            results.push((outpoint, entry));
+        } else {
+            truncated = true;
+        }
+    }
+    Ok(UtxoScanPage {
+        utxos: results,
+        total_utxo_count,
+        spendable_qbits,
+        immature_qbits,
+        truncated,
+    })
 }
 
 fn apply_utxo_delta(utxos: &mut redb::Table<'_, &[u8], &[u8]>, delta: &UtxoDelta) -> Result<()> {

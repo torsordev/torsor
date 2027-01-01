@@ -612,8 +612,8 @@ fn cmd_wallet(
             let w = open_matching_wallet(wallet_path, network, &pass)?;
             let bal = if let Some(client) = rpc {
                 let addrs = w.derived_addresses()?;
-                let (tip_h, maturity, utxos) = run_async(client.batch_utxos(network, &addrs))?;
-                w.balance_from_utxos(&utxos, tip_h, maturity)?
+                let (_, _, bal) = run_async(client.batch_balance(network, &addrs))?;
+                bal
             } else {
                 let node = LocalNode::open(data_dir, network)?;
                 let (_, height, _) = node.chain().tip_info()?;
@@ -730,6 +730,13 @@ fn cmd_send(args: SendArgs<'_>) -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut w = open_matching_wallet(args.wallet_path, args.network, args.pass)?;
     let recipient = Address::decode(args.to)?;
+    if recipient.network() != args.network {
+        return Err(NodeError::NetworkMismatch {
+            expected: args.network,
+            actual: recipient.network(),
+        }
+        .into());
+    }
 
     if let Some(client) = args.rpc {
         if args.mine {
@@ -738,18 +745,32 @@ fn cmd_send(args: SendArgs<'_>) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         let addrs = w.derived_addresses()?;
-        let (tip_h, maturity, utxos) = run_async(client.batch_utxos(args.network, &addrs))?;
+        let (tip_h, maturity, truncated, utxos) =
+            run_async(client.batch_utxos_for_spend(args.network, &addrs))?;
         let next_h = tip_h
             .checked_add(1)
             .ok_or("node tip height overflowed u64")?;
-        let tx = w.build_and_sign_transfer_from_utxos(
+        let tx = match w.build_and_sign_transfer_from_utxos(
             &utxos,
             next_h,
             maturity,
             &recipient,
             args.amount_qbits,
             args.fee_qbits,
-        )?;
+        ) {
+            Ok(tx) => tx,
+            Err(NodeError::InsufficientFunds {
+                required,
+                available,
+            }) if truncated => {
+                return Err(format!(
+                    "insufficient spendable funds in returned {} UTXOs (required {required} qbits, available {available} qbits; gateway truncated >1000 UTXOs — stop node and use local --data-dir)",
+                    utxos.len()
+                )
+                .into());
+            }
+            Err(err) => return Err(err.into()),
+        };
         if args.raw_only {
             eprintln!("signed offline: txid={}", tx.txid());
             println!("{}", hex::encode(tx.serialize_with_witness()));

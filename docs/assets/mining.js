@@ -6,7 +6,7 @@
       page_title: "Mine Torsor (TORS) — Post-Quantum PoW Testnet Guide",
       skip_link: "Skip to main content",
       nav_repo: "Source code",
-      nav_release: "v0.1.0-testnet",
+      nav_release: "v0.1.1-testnet",
       nav_pool: "Pool RPC",
       hero_status: "Public Testnet active — Mainnet not launched yet (0% premine)",
       hero_title: "Mine a post-quantum Bitcoin-style chain from your CPU",
@@ -19,7 +19,7 @@
       tab_expert_sub: "Consensus specs, benchmarks, Pool RPC, VPS",
       facts_title: "Testnet coordinates",
       fact_seed: "Built-in Tor v3 Seed (auto-dialed)",
-      fact_sha: "v0.1.0-testnet source archive SHA-256",
+      fact_sha: "v0.1.1-testnet source archive SHA-256",
       fact_supply: "Monetary rules",
       fact_supply_val: "21,000,000 TORS cap, 50 TORS/block, 100-block maturity, 0% premine",
       fact_notice: "Testnet disclaimer",
@@ -75,7 +75,7 @@
         "Open http://127.0.0.1:8080 in your browser to see live block height, P2P ML-KEM peer count, and paste your ttors1... address into the UTXO inspector.",
       noob_watch_2:
         "Wait 10 to 20 seconds for the first Tor v3 circuit: peer count moves from 0 to 1 or more and mined blocks sync across the network.",
-      noob_watch_3: "Check your wallet balance from a second terminal without stopping the miner:",
+      noob_watch_3: "Check your wallet balance from a second terminal (inside the torsor folder) without stopping the miner:",
       noob_maturity_note:
         "Just like Bitcoin, each mined block reward (50 TORS) stays immature for 100 subsequent blocks before becoming spendable.",
       faq_title: "Troubleshooting & beginner FAQ",
@@ -90,7 +90,7 @@
         "On Ubuntu/Debian run: sudo apt install -y build-essential cmake pkg-config. On macOS install Command Line Tools with: xcode-select --install.",
       faq4_q: "How do I check my balance if I mined more than 1,000 blocks?",
       faq4_a:
-        "The HTTP gateway intentionally caps JSON UTXO queries at 1,000 items to prevent memory abuse. Stop the miner with Ctrl + C and run wallet balance against your local database with --data-dir ./testnet-data (omitting --node-url).",
+        "Live wallet balance --node-url http://127.0.0.1:8080 computes exact untruncated totals in O(1) memory even past 1,000 mined blocks. For full offline UTXO inspection or recovery scans over 1,000+ UTXOs, stop the miner with Ctrl + C and pass --data-dir ./testnet-data instead of --node-url.",
       faq5_q: "How do I recover my wallet if I lose the JSON file?",
       faq5_a:
         "Save your 24 recovery words into a temporary file (chmod 600 words.txt), run torsor-cli --network testnet --wallet ./restored.json --node-url http://127.0.0.1:8080 --passphrase-stdin wallet restore --words-file ./words.txt --scan, then securely delete words.txt.",
@@ -137,7 +137,7 @@
       page_title: "Miner Torsor (TORS) — Guide Testnet Post-Quantique",
       skip_link: "Aller au contenu principal",
       nav_repo: "Code source",
-      nav_release: "v0.1.0-testnet",
+      nav_release: "v0.1.1-testnet",
       nav_pool: "RPC Pool",
       hero_status: "Testnet public actif — Mainnet non lancé (0 % pré-minage)",
       hero_title: "Minez une blockchain post-quantique façon Bitcoin depuis votre CPU",
@@ -150,7 +150,7 @@
       tab_expert_sub: "Specs consensus, benchmarks, Pool RPC, VPS",
       facts_title: "Coordonnées du Testnet",
       fact_seed: "Seed Tor v3 intégré (connexion auto)",
-      fact_sha: "SHA-256 de l'archive source v0.1.0-testnet",
+      fact_sha: "SHA-256 de l'archive source v0.1.1-testnet",
       fact_supply: "Règles monétaires",
       fact_supply_val: "21 000 000 TORS max, 50 TORS/bloc, maturité 100 blocs, 0 % pré-minage",
       fact_notice: "Avertissement Testnet",
@@ -206,7 +206,7 @@
         "Ouvrez http://127.0.0.1:8080 dans votre navigateur pour voir la hauteur des blocs en direct, le nombre de pairs P2P ML-KEM, et inspecter votre adresse ttors1....",
       noob_watch_2:
         "Patientez 10 à 20 secondes pour le premier circuit Tor v3 : le nombre de pairs passe à 1 ou plus et vos blocs se synchronisent sur le réseau.",
-      noob_watch_3: "Consultez votre solde depuis un 2e Terminal sans arrêter le mineur :",
+      noob_watch_3: "Consultez votre solde depuis un 2e Terminal (dans le dossier torsor) sans arrêter le mineur :",
       noob_maturity_note:
         "Comme sur Bitcoin, chaque récompense de bloc miné (50 TORS) reste immature pendant 100 blocs suivants avant de devenir dépensable.",
       faq_title: "Dépannage & FAQ débutants",
@@ -221,7 +221,7 @@
         "Sur Ubuntu/Debian lancez : sudo apt install -y build-essential cmake pkg-config. Sur macOS installez les outils Xcode : xcode-select --install.",
       faq4_q: "Comment voir mon solde après plus de 1 000 blocs minés ?",
       faq4_a:
-        "La passerelle HTTP plafonne volontairement les requêtes JSON à 1 000 UTXO contre les abus mémoire. Arrêtez le mineur (Ctrl + C) puis lancez wallet balance directement sur la base locale avec --data-dir ./testnet-data (sans --node-url).",
+        "La commande live wallet balance --node-url http://127.0.0.1:8080 calcule les totaux exacts en mémoire O(1), même au-delà de 1 000 blocs minés. Pour un scan complet ou une restauration au-delà de 1 000 UTXO, arrêtez le mineur (Ctrl + C) et utilisez --data-dir ./testnet-data à la place de --node-url.",
       faq5_q: "Comment restaurer mon portefeuille si je perds le fichier JSON ?",
       faq5_a:
         "Enregistrez vos 24 mots dans un fichier temporaire (chmod 600 mots.txt), lancez torsor-cli --network testnet --wallet ./restored.json --node-url http://127.0.0.1:8080 --passphrase-stdin wallet restore --words-file ./mots.txt --scan, puis supprimez mots.txt.",

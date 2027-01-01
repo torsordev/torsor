@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
@@ -6,13 +6,14 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
-use torsor_core::{OutPoint, Transaction, TxOut, UtxoEntry};
+use torsor_core::{MAX_MONEY, OutPoint, Transaction, TxOut, UtxoEntry};
 use torsor_crypto::{Address, Hash384, Network};
 use torsor_gateway::{
     BatchUtxosResponse, ChallengeToken, StatusResponse, SubmitTxResponse, solve_challenge_bounded,
 };
 
 use crate::error::{NodeError, Result};
+use crate::wallet::WalletBalance;
 
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -93,28 +94,101 @@ impl NodeRpcClient {
         self.request_json("GET", "/api/v1/status", None).await
     }
 
+    /// Fetch exact untruncated live wallet balance across arbitrary addresses using
+    /// `POST /api/v1/utxos/batch`'s O(1)-memory summary totals (works past 1,000+ mined UTXOs).
+    pub async fn batch_balance(
+        &self,
+        expected_network: Network,
+        addresses: &[Address],
+    ) -> Result<(u64, u64, WalletBalance)> {
+        let expected_maturity = default_maturity(expected_network);
+        let unique_addrs = deduplicate_addresses(addresses);
+        if unique_addrs.is_empty() {
+            let st = self.status().await?;
+            verify_network_label(&st.network, expected_network)?;
+            return Ok((
+                st.tip_height,
+                expected_maturity,
+                WalletBalance {
+                    spendable_qbits: 0,
+                    immature_qbits: 0,
+                    utxo_count: 0,
+                },
+            ));
+        }
+
+        let (tip_h, maturity, responses) = self
+            .fetch_consistent_batch_chunks(expected_network, &unique_addrs)
+            .await?;
+
+        let mut spendable_qbits: u64 = 0;
+        let mut immature_qbits: u64 = 0;
+        let mut utxo_count: u64 = 0;
+
+        for (chunk, resp) in unique_addrs.chunks(BATCH_CHUNK_SIZE).zip(&responses) {
+            let chunk_hashes: HashSet<Hash384> = chunk.iter().map(|a| a.script_hash()).collect();
+            let (c_spend, c_imm, c_cnt) =
+                validate_chunk_balance(resp, &chunk_hashes, tip_h, maturity)?;
+            spendable_qbits = checked_money_add(spendable_qbits, c_spend)?;
+            immature_qbits = checked_money_add(immature_qbits, c_imm)?;
+            let _ = checked_money_add(spendable_qbits, immature_qbits)?;
+            utxo_count = utxo_count
+                .checked_add(c_cnt)
+                .ok_or_else(|| NodeError::Rpc("gateway UTXO count overflow".into()))?;
+        }
+
+        let utxo_count_usize = usize::try_from(utxo_count)
+            .map_err(|_| NodeError::Rpc("gateway UTXO count exceeds platform usize".into()))?;
+        Ok((
+            tip_h,
+            maturity,
+            WalletBalance {
+                spendable_qbits,
+                immature_qbits,
+                utxo_count: utxo_count_usize,
+            },
+        ))
+    }
+
     /// Fetch deduplicated UTXOs across arbitrary wallet addresses using `POST /api/v1/utxos/batch`.
-    /// Retries if `tip_height` shifts across multi-chunk queries to prevent torn snapshots.
+    /// Fails closed if the gateway truncates (`>1000 UTXOs`) so restore discovery never drops indices.
     /// Returns `(tip_height, coinbase_maturity, utxos)`.
     pub async fn batch_utxos(
         &self,
         expected_network: Network,
         addresses: &[Address],
     ) -> Result<(u64, u64, Vec<(OutPoint, UtxoEntry)>)> {
-        let min_maturity = default_maturity(expected_network);
-        if addresses.is_empty() {
-            let st = self.status().await?;
-            verify_network_label(&st.network, expected_network)?;
-            return Ok((st.tip_height, min_maturity, Vec::new()));
-        }
+        let (tip_h, maturity, _, utxos) = self
+            .fetch_batch_utxos_inner(expected_network, addresses, true)
+            .await?;
+        Ok((tip_h, maturity, utxos))
+    }
+
+    /// Fetch deduplicated UTXOs for spending, tolerating gateway truncation (`>1000 UTXOs`)
+    /// so miners with thousands of coinbases can still build and broadcast transactions live.
+    /// Returns `(tip_height, coinbase_maturity, truncated, utxos)`.
+    pub async fn batch_utxos_for_spend(
+        &self,
+        expected_network: Network,
+        addresses: &[Address],
+    ) -> Result<(u64, u64, bool, Vec<(OutPoint, UtxoEntry)>)> {
+        self.fetch_batch_utxos_inner(expected_network, addresses, false)
+            .await
+    }
+
+    async fn fetch_consistent_batch_chunks(
+        &self,
+        expected_network: Network,
+        unique_addrs: &[&Address],
+    ) -> Result<(u64, u64, Vec<BatchUtxosResponse>)> {
+        let expected_maturity = default_maturity(expected_network);
 
         for _attempt in 0..MAX_SNAPSHOT_RETRIES {
-            let mut snapshot_height: Option<u64> = None;
-            let mut maturity: u64 = min_maturity;
-            let mut dedup: HashMap<OutPoint, UtxoEntry> = HashMap::new();
-            let mut height_changed = false;
+            let mut snapshot: Option<(u64, String)> = None;
+            let mut responses = Vec::with_capacity(unique_addrs.len().div_ceil(BATCH_CHUNK_SIZE));
+            let mut tip_changed = false;
 
-            for chunk in addresses.chunks(BATCH_CHUNK_SIZE) {
+            for chunk in unique_addrs.chunks(BATCH_CHUNK_SIZE) {
                 let encoded: Vec<String> = chunk
                     .iter()
                     .map(|a| a.encode())
@@ -124,59 +198,85 @@ impl NodeRpcClient {
                     .request_json("POST", "/api/v1/utxos/batch", Some(&body))
                     .await?;
                 verify_network_label(&resp.network, expected_network)?;
-                if resp.coinbase_maturity < min_maturity {
+                if resp.coinbase_maturity != expected_maturity {
                     return Err(NodeError::Rpc(format!(
-                        "gateway reported invalid coinbase_maturity {} (expected >= {min_maturity})",
+                        "gateway reported invalid coinbase_maturity {} (expected {expected_maturity})",
                         resp.coinbase_maturity
                     )));
                 }
-                if let Some(prev_h) = snapshot_height {
-                    if resp.tip_height != prev_h {
-                        height_changed = true;
+                if let Some((prev_h, prev_hash)) = &snapshot {
+                    if resp.tip_height != *prev_h || resp.tip_hash != *prev_hash {
+                        tip_changed = true;
                         break;
                     }
                 } else {
-                    snapshot_height = Some(resp.tip_height);
+                    snapshot = Some((resp.tip_height, resp.tip_hash.clone()));
                 }
-                maturity = resp.coinbase_maturity;
-                if resp.truncated {
-                    return Err(NodeError::Rpc(
-                        "gateway truncated batch UTXO response (>1000 UTXOs); use smaller scan range or local chain.redb".into(),
-                    ));
-                }
-                for item in resp.utxos {
-                    let txid = Hash384::from_hex(&item.txid)
-                        .map_err(|e| NodeError::Rpc(format!("invalid txid from gateway: {e}")))?;
-                    let script_hash = Hash384::from_hex(&item.script_hash).map_err(|e| {
-                        NodeError::Rpc(format!("invalid script_hash from gateway: {e}"))
-                    })?;
-                    let op = OutPoint::new(txid, item.vout);
-                    dedup.insert(
-                        op,
-                        UtxoEntry {
-                            output: TxOut {
-                                value: item.value_qbits,
-                                script_hash,
-                            },
-                            height: item.height,
-                            is_coinbase: item.is_coinbase,
-                        },
-                    );
-                }
+                responses.push(resp);
             }
 
-            if !height_changed {
-                return Ok((
-                    snapshot_height.unwrap_or(0),
-                    maturity,
-                    dedup.into_iter().collect(),
-                ));
+            if !tip_changed {
+                let tip_h = snapshot.map(|(h, _)| h).unwrap_or(0);
+                return Ok((tip_h, expected_maturity, responses));
             }
         }
 
         Err(NodeError::Rpc(
-            "tip_height changed repeatedly across multi-chunk UTXO scan; retry request".into(),
+            "chain tip changed repeatedly across multi-chunk UTXO scan; retry request".into(),
         ))
+    }
+
+    async fn fetch_batch_utxos_inner(
+        &self,
+        expected_network: Network,
+        addresses: &[Address],
+        fail_on_truncated: bool,
+    ) -> Result<(u64, u64, bool, Vec<(OutPoint, UtxoEntry)>)> {
+        let expected_maturity = default_maturity(expected_network);
+        let unique_addrs = deduplicate_addresses(addresses);
+        if unique_addrs.is_empty() {
+            let st = self.status().await?;
+            verify_network_label(&st.network, expected_network)?;
+            return Ok((st.tip_height, expected_maturity, false, Vec::new()));
+        }
+
+        let (tip_h, maturity, responses) = self
+            .fetch_consistent_batch_chunks(expected_network, &unique_addrs)
+            .await?;
+        let mut any_truncated = false;
+        let mut dedup: HashMap<OutPoint, UtxoEntry> = HashMap::new();
+
+        for resp in responses {
+            let chunk_truncated = resp.truncated || resp.total_utxo_count > resp.utxos.len() as u64;
+            if chunk_truncated {
+                if fail_on_truncated {
+                    return Err(NodeError::Rpc(
+                        "gateway truncated batch UTXO response (>1000 UTXOs); use smaller scan range or local chain.redb".into(),
+                    ));
+                }
+                any_truncated = true;
+            }
+            for item in resp.utxos {
+                let txid = Hash384::from_hex(&item.txid)
+                    .map_err(|e| NodeError::Rpc(format!("invalid txid from gateway: {e}")))?;
+                let script_hash = Hash384::from_hex(&item.script_hash).map_err(|e| {
+                    NodeError::Rpc(format!("invalid script_hash from gateway: {e}"))
+                })?;
+                dedup.insert(
+                    OutPoint::new(txid, item.vout),
+                    UtxoEntry {
+                        output: TxOut {
+                            value: item.value_qbits,
+                            script_hash,
+                        },
+                        height: item.height,
+                        is_coinbase: item.is_coinbase,
+                    },
+                );
+            }
+        }
+
+        Ok((tip_h, maturity, any_truncated, dedup.into_iter().collect()))
     }
 
     /// Request a fresh `"tx"` Argon2id challenge, validate safe client bounds, solve locally,
@@ -478,6 +578,105 @@ fn verify_network_label(actual: &str, expected: Network) -> Result<()> {
     Ok(())
 }
 
+fn checked_money_add(a: u64, b: u64) -> Result<u64> {
+    let sum = a
+        .checked_add(b)
+        .ok_or_else(|| NodeError::Rpc("gateway balance overflow".into()))?;
+    if sum > MAX_MONEY {
+        return Err(NodeError::Rpc(
+            "gateway reported balance exceeding MAX_MONEY".into(),
+        ));
+    }
+    Ok(sum)
+}
+
+fn validate_chunk_balance(
+    resp: &BatchUtxosResponse,
+    chunk_hashes: &HashSet<Hash384>,
+    tip_height: u64,
+    maturity: u64,
+) -> Result<(u64, u64, u64)> {
+    let mut seen_outpoints: HashSet<OutPoint> = HashSet::with_capacity(resp.utxos.len());
+    let mut item_spendable: u64 = 0;
+    let mut item_immature: u64 = 0;
+    let mut item_count: u64 = 0;
+
+    for item in &resp.utxos {
+        let txid = Hash384::from_hex(&item.txid)
+            .map_err(|e| NodeError::Rpc(format!("invalid txid from gateway: {e}")))?;
+        let script_hash = Hash384::from_hex(&item.script_hash)
+            .map_err(|e| NodeError::Rpc(format!("invalid script_hash from gateway: {e}")))?;
+        if !chunk_hashes.contains(&script_hash) {
+            return Err(NodeError::Rpc(
+                "gateway returned UTXO for unrequested script_hash".into(),
+            ));
+        }
+        if !seen_outpoints.insert(OutPoint::new(txid, item.vout)) {
+            return Err(NodeError::Rpc(
+                "gateway returned duplicate UTXO outpoint in batch response".into(),
+            ));
+        }
+        let mature = !item.is_coinbase || tip_height >= item.height.saturating_add(maturity);
+        if mature {
+            item_spendable = checked_money_add(item_spendable, item.value_qbits)?;
+        } else {
+            item_immature = checked_money_add(item_immature, item.value_qbits)?;
+        }
+        let _ = checked_money_add(item_spendable, item_immature)?;
+        item_count = item_count
+            .checked_add(1)
+            .ok_or_else(|| NodeError::Rpc("UTXO count overflow".into()))?;
+    }
+
+    let summary_omitted =
+        resp.total_utxo_count == 0 && resp.spendable_qbits == 0 && resp.immature_qbits == 0;
+    if summary_omitted {
+        if resp.truncated {
+            return Err(NodeError::Rpc(
+                "gateway truncated batch UTXO response (>1000 UTXOs) without summary totals; upgrade node or query local chain.redb".into(),
+            ));
+        }
+        return Ok((item_spendable, item_immature, item_count));
+    }
+
+    let _ = checked_money_add(resp.spendable_qbits, resp.immature_qbits)?;
+    let chunk_truncated = resp.truncated || resp.total_utxo_count > item_count;
+    if chunk_truncated {
+        if resp.total_utxo_count <= item_count
+            || resp.spendable_qbits < item_spendable
+            || resp.immature_qbits < item_immature
+        {
+            return Err(NodeError::Rpc(
+                "gateway reported inconsistent truncated UTXO summary totals".into(),
+            ));
+        }
+    } else if resp.total_utxo_count != item_count
+        || resp.spendable_qbits != item_spendable
+        || resp.immature_qbits != item_immature
+    {
+        return Err(NodeError::Rpc(
+            "gateway summary totals do not match returned UTXOs".into(),
+        ));
+    }
+
+    Ok((
+        resp.spendable_qbits,
+        resp.immature_qbits,
+        resp.total_utxo_count,
+    ))
+}
+
+fn deduplicate_addresses(addresses: &[Address]) -> Vec<&Address> {
+    let mut seen = HashSet::with_capacity(addresses.len());
+    let mut out = Vec::with_capacity(addresses.len());
+    for addr in addresses {
+        if seen.insert(addr.script_hash()) {
+            out.push(addr);
+        }
+    }
+    out
+}
+
 const fn default_maturity(network: Network) -> u64 {
     match network {
         Network::Devnet => 5,
@@ -609,5 +808,90 @@ mod tests {
             ..evil
         };
         assert!(validate_remote_challenge(&evil_bits).is_err());
+    }
+
+    #[test]
+    fn batch_balance_validation_handles_truncated_legacy_and_rejects_forgeries() {
+        use torsor_crypto::sha3_384;
+        use torsor_gateway::BatchUtxoItem;
+
+        let script = sha3_384(b"miner-script");
+        let other_script = sha3_384(b"unrequested-script");
+        let mut hashes = HashSet::new();
+        hashes.insert(script);
+
+        let mk_item = |tag: &[u8], val: u64, h: u64, sh: Hash384| BatchUtxoItem {
+            txid: sha3_384(tag).to_hex(),
+            vout: 0,
+            value_qbits: val,
+            script_hash: sh.to_hex(),
+            height: h,
+            is_coinbase: true,
+            mature: h + 100 <= 500,
+        };
+
+        // 1. Valid truncated response with O(1) summary totals > returned slice
+        let truncated_ok = BatchUtxosResponse {
+            network: "Testnet".into(),
+            tip_height: 500,
+            tip_hash: sha3_384(b"tip").to_hex(),
+            coinbase_maturity: 100,
+            truncated: true,
+            total_utxo_count: 1_500,
+            spendable_qbits: 70_000 * 100_000_000,
+            immature_qbits: 5_000 * 100_000_000,
+            utxos: vec![
+                mk_item(b"u1", 50 * 100_000_000, 10, script),
+                mk_item(b"u2", 50 * 100_000_000, 490, script),
+            ],
+        };
+        assert_eq!(
+            validate_chunk_balance(&truncated_ok, &hashes, 500, 100).unwrap(),
+            (70_000 * 100_000_000, 5_000 * 100_000_000, 1_500)
+        );
+
+        // 2. Legacy gateway fallback (all summary fields omitted/zero, truncated=false)
+        let legacy_ok = BatchUtxosResponse {
+            truncated: false,
+            total_utxo_count: 0,
+            spendable_qbits: 0,
+            immature_qbits: 0,
+            ..truncated_ok.clone()
+        };
+        assert_eq!(
+            validate_chunk_balance(&legacy_ok, &hashes, 500, 100).unwrap(),
+            (50 * 100_000_000, 50 * 100_000_000, 2)
+        );
+
+        // 3. Legacy gateway truncated without summary totals MUST fail closed
+        let legacy_trunc = BatchUtxosResponse {
+            truncated: true,
+            ..legacy_ok
+        };
+        assert!(validate_chunk_balance(&legacy_trunc, &hashes, 500, 100).is_err());
+
+        // 4. Forged balance > MAX_MONEY MUST be rejected
+        let forged_money = BatchUtxosResponse {
+            spendable_qbits: MAX_MONEY + 1,
+            ..truncated_ok.clone()
+        };
+        assert!(validate_chunk_balance(&forged_money, &hashes, 500, 100).is_err());
+
+        // 5. Non-truncated summary mismatch MUST be rejected
+        let mismatched = BatchUtxosResponse {
+            truncated: false,
+            total_utxo_count: 2,
+            spendable_qbits: 999,
+            immature_qbits: 50 * 100_000_000,
+            ..truncated_ok.clone()
+        };
+        assert!(validate_chunk_balance(&mismatched, &hashes, 500, 100).is_err());
+
+        // 6. Unrequested script_hash MUST be rejected
+        let wrong_script = BatchUtxosResponse {
+            utxos: vec![mk_item(b"u3", 50 * 100_000_000, 10, other_script)],
+            ..truncated_ok
+        };
+        assert!(validate_chunk_balance(&wrong_script, &hashes, 500, 100).is_err());
     }
 }

@@ -14,4 +14,4 @@ pub use pow::{
     AsertParams, U384, block_work, calculate_asert_bits, compact_to_target, hash_meets_target,
     target_to_compact,
 };
-pub use storage::{BlockUndo, ChainStore, HeaderRecord, TxUndo, UtxoDelta};
+pub use storage::{BlockUndo, ChainStore, HeaderRecord, TxUndo, UtxoDelta, UtxoScanPage};

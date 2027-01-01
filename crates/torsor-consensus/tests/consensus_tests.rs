@@ -442,6 +442,70 @@ fn excessive_coinbase_reward_and_invalid_heavier_fork_are_rejected() {
     assert_eq!(tip_hash, b1.block_hash());
 }
 
+#[test]
+fn utxo_scan_page_computes_exact_untruncated_totals_when_limited() {
+    let dir = tempdir().unwrap();
+    let params = ChainParams::devnet(); // coinbase_maturity = 5
+    let chain = ChainState::open(dir.path().join("scan_totals.redb"), params.clone()).unwrap();
+
+    let miner = sha3_384(b"scan-totals-miner");
+    let mut now = params.genesis_block.header.timestamp + 60;
+    for _ in 1..=8 {
+        let blk = chain.mine_next_block(miner, vec![], now).unwrap();
+        chain.submit_block(&blk, now).unwrap();
+        now += 60;
+    }
+
+    let (_, tip_h, _) = chain.tip_info().unwrap();
+    assert_eq!(tip_h, 8);
+
+    // At height 8 with maturity 5: heights 1, 2, 3 are mature (3 * 50 = 150 TORS),
+    // heights 4, 5, 6, 7, 8 are immature (5 * 50 = 250 TORS).
+    let mut targets = std::collections::HashSet::new();
+    targets.insert(miner);
+    let page = chain
+        .store()
+        .scan_utxos_for_scripts_with_totals(&targets, tip_h, params.coinbase_maturity, 2)
+        .unwrap();
+
+    assert!(page.truncated);
+    assert_eq!(page.utxos.len(), 2);
+    assert_eq!(page.total_utxo_count, 8);
+    assert_eq!(page.spendable_qbits, 150 * QBITS_PER_TORS);
+    assert_eq!(page.immature_qbits, 250 * QBITS_PER_TORS);
+
+    // Unbounded limit yields identical totals with truncated = false.
+    let full = chain
+        .store()
+        .scan_utxos_for_scripts_with_totals(&targets, tip_h, params.coinbase_maturity, 100)
+        .unwrap();
+    assert!(!full.truncated);
+    assert_eq!(full.utxos.len(), 8);
+    assert_eq!(full.total_utxo_count, 8);
+    assert_eq!(full.spendable_qbits, 150 * QBITS_PER_TORS);
+    assert_eq!(full.immature_qbits, 250 * QBITS_PER_TORS);
+
+    // limit = 0 still computes exact O(1) totals while returning zero concrete UTXOs.
+    let zero_lim = chain
+        .store()
+        .scan_utxos_for_scripts_with_totals(&targets, tip_h, params.coinbase_maturity, 0)
+        .unwrap();
+    assert!(zero_lim.truncated);
+    assert!(zero_lim.utxos.is_empty());
+    assert_eq!(zero_lim.total_utxo_count, 8);
+    assert_eq!(zero_lim.spendable_qbits, 150 * QBITS_PER_TORS);
+    assert_eq!(zero_lim.immature_qbits, 250 * QBITS_PER_TORS);
+
+    // Empty target set returns zeroed page without scanning.
+    let empty_targets = std::collections::HashSet::new();
+    let empty_page = chain
+        .store()
+        .scan_utxos_for_scripts_with_totals(&empty_targets, tip_h, params.coinbase_maturity, 10)
+        .unwrap();
+    assert!(!empty_page.truncated);
+    assert_eq!(empty_page.total_utxo_count, 0);
+}
+
 fn mine_custom_block(
     chain: &ChainState,
     prev_hash: torsor_crypto::Hash384,

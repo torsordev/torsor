@@ -213,11 +213,25 @@ async fn live_rpc_client_queries_balance_restores_and_broadcasts_without_stoppin
     assert_eq!(st.mempool_txs, 0);
 
     // 3. Live wallet balance query via POST /api/v1/utxos/batch while server holds redb lock!
+    //    Verify both O(1) batch_balance (with duplicate addresses deduped!) and batch_utxos_for_spend.
     let alice_addrs = alice.derived_addresses().unwrap();
-    let (tip_h, maturity, utxos) = client
-        .batch_utxos(Network::Devnet, &alice_addrs)
+    let mut doubled_addrs = alice_addrs.clone();
+    doubled_addrs.extend_from_slice(&alice_addrs);
+    let (bal_h, bal_mat, rpc_bal) = client
+        .batch_balance(Network::Devnet, &doubled_addrs)
         .await
         .unwrap();
+    assert_eq!(bal_h, 6);
+    assert_eq!(bal_mat, 5);
+    assert_eq!(rpc_bal.spendable_qbits, 50 * QBITS_PER_TORS);
+    assert_eq!(rpc_bal.immature_qbits, 250 * QBITS_PER_TORS);
+    assert_eq!(rpc_bal.utxo_count, 6);
+
+    let (tip_h, maturity, truncated, utxos) = client
+        .batch_utxos_for_spend(Network::Devnet, &alice_addrs)
+        .await
+        .unwrap();
+    assert!(!truncated);
     let bal = alice.balance_from_utxos(&utxos, tip_h, maturity).unwrap();
     assert_eq!(bal.spendable_qbits, 50 * QBITS_PER_TORS);
     assert_eq!(bal.immature_qbits, 250 * QBITS_PER_TORS);

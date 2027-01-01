@@ -138,6 +138,7 @@ pub struct AddressUtxosResponse {
     pub network: String,
     pub spendable_qbits: u64,
     pub immature_qbits: u64,
+    pub total_utxo_count: u64,
     pub truncated: bool,
     pub utxos: Vec<UtxoInfo>,
 }
@@ -178,13 +179,22 @@ pub struct BatchUtxoItem {
     pub mature: bool,
 }
 
-/// Response payload for `POST /api/v1/utxos/batch` with active tip height and coinbase maturity.
+/// Response payload for `POST /api/v1/utxos/batch` with active tip height/hash, coinbase maturity,
+/// and exact O(1)-memory untruncated balance totals even when `utxos` exceeds `MAX_UTXOS_RETURNED`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchUtxosResponse {
     pub network: String,
     pub tip_height: u64,
+    #[serde(default)]
+    pub tip_hash: String,
     pub coinbase_maturity: u64,
     pub truncated: bool,
+    #[serde(default)]
+    pub total_utxo_count: u64,
+    #[serde(default)]
+    pub spendable_qbits: u64,
+    #[serde(default)]
+    pub immature_qbits: u64,
     pub utxos: Vec<BatchUtxoItem>,
 }
 
@@ -385,10 +395,10 @@ async fn verify_challenge_async(
     expected_scope: &str,
     now_unix: u64,
 ) -> Result<()> {
-    // 1. Acquire concurrency permit BEFORE verifying so Argon2id flood cannot exhaust blocking pool.
-    let _permit = state
-        .argon2_permits
-        .try_acquire()
+    // 1. Acquire owned concurrency permit BEFORE verifying and move it into spawn_blocking so
+    //    client disconnects cannot leak Argon2id slots.
+    let permit = Arc::clone(&state.argon2_permits)
+        .try_acquire_owned()
         .map_err(|_| GatewayError::RateLimited)?;
 
     // 2. Microsecond lock-held HMAC + expiry + single-use salt consumption (prevents retry-DoS!).
@@ -400,10 +410,13 @@ async fn verify_challenge_async(
         mgr.pre_verify_and_consume(token, expected_scope, now_unix)?
     };
 
-    // 3. Execute Argon2id lock-free on blocking thread pool!
-    tokio::task::spawn_blocking(move || verify_reserved_argon2id(&reserved, nonce))
-        .await
-        .map_err(|_| GatewayError::Internal("argon2 task panicked".into()))?
+    // 3. Execute Argon2id lock-free on blocking thread pool while holding the owned permit!
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        verify_reserved_argon2id(&reserved, nonce)
+    })
+    .await
+    .map_err(|_| GatewayError::Internal("argon2 task panicked".into()))?
 }
 
 async fn handle_status(
@@ -587,69 +600,60 @@ async fn handle_address_utxos(
     Path(raw_addr): Path<String>,
 ) -> Result<Json<AddressUtxosResponse>> {
     check_limiter(&state.general_limiter, addr)?;
-    let _scan_permit = state
-        .utxo_scan_permits
-        .try_acquire()
-        .map_err(|_| GatewayError::RateLimited)?;
     let parsed = Address::decode(&raw_addr)
         .map_err(|e| GatewayError::BadRequest(format!("invalid Torsor address: {e}")))?;
+    let scan_permit = Arc::clone(&state.utxo_scan_permits)
+        .try_acquire_owned()
+        .map_err(|_| GatewayError::RateLimited)?;
 
     let eng_c = Arc::clone(&state.engine);
     let resp = tokio::task::spawn_blocking(move || {
-        let eng = eng_c
-            .lock()
-            .map_err(|_| GatewayError::Internal("engine lock".into()))?;
-        if parsed.network() != eng.network() {
-            return Err(GatewayError::BadRequest(format!(
-                "address belongs to {:?}, node runs {:?}",
-                parsed.network(),
-                eng.network()
-            )));
-        }
+        let _scan_permit = scan_permit;
+        // Brief lock only to verify network & clone Arc<redb::Database>; tip + UTXO scan run
+        // atomically in ONE lock-free redb MVCC read transaction!
+        let (maturity, store) = {
+            let eng = eng_c
+                .lock()
+                .map_err(|_| GatewayError::Internal("engine lock".into()))?;
+            if parsed.network() != eng.network() {
+                return Err(GatewayError::BadRequest(format!(
+                    "address belongs to {:?}, node runs {:?}",
+                    parsed.network(),
+                    eng.network()
+                )));
+            }
+            (
+                eng.chain.params().coinbase_maturity,
+                eng.chain.store().clone(),
+            )
+        };
 
-        let (_, tip_height, _) = eng
-            .chain
-            .tip_info()
-            .map_err(|e| GatewayError::Internal(e.to_string()))?;
-        let maturity = eng.chain.params().coinbase_maturity;
         let mut target = std::collections::HashSet::with_capacity(1);
         target.insert(parsed.script_hash());
-        let raw_utxos = eng
-            .chain
-            .store()
-            .list_utxos_for_scripts_limited(&target, MAX_UTXOS_RETURNED + 1)
+        let (_, tip_height, page) = store
+            .scan_utxos_at_tip_for_scripts_with_totals(&target, maturity, MAX_UTXOS_RETURNED)
             .map_err(|e| GatewayError::Internal(e.to_string()))?;
 
-        let mut spendable_qbits: u64 = 0;
-        let mut immature_qbits: u64 = 0;
-        let truncated = raw_utxos.len() > MAX_UTXOS_RETURNED;
-        let mut utxos = Vec::with_capacity(raw_utxos.len().min(MAX_UTXOS_RETURNED));
-
-        for (idx, (op, entry)) in raw_utxos.into_iter().enumerate() {
+        let mut utxos = Vec::with_capacity(page.utxos.len());
+        for (op, entry) in page.utxos {
             let mature = !entry.is_coinbase || tip_height >= entry.height.saturating_add(maturity);
-            if mature {
-                spendable_qbits = spendable_qbits.saturating_add(entry.output.value);
-            } else {
-                immature_qbits = immature_qbits.saturating_add(entry.output.value);
-            }
-            if idx < MAX_UTXOS_RETURNED {
-                utxos.push(UtxoInfo {
-                    txid: op.txid.to_hex(),
-                    vout: op.vout,
-                    value_qbits: entry.output.value,
-                    height: entry.height,
-                    is_coinbase: entry.is_coinbase,
-                    mature,
-                });
-            }
+            utxos.push(UtxoInfo {
+                txid: op.txid.to_hex(),
+                vout: op.vout,
+                value_qbits: entry.output.value,
+                height: entry.height,
+                is_coinbase: entry.is_coinbase,
+                mature,
+            });
         }
 
         Ok::<_, GatewayError>(AddressUtxosResponse {
             address: raw_addr,
             network: format!("{:?}", parsed.network()),
-            spendable_qbits,
-            immature_qbits,
-            truncated,
+            spendable_qbits: page.spendable_qbits,
+            immature_qbits: page.immature_qbits,
+            total_utxo_count: page.total_utxo_count,
+            truncated: page.truncated,
             utxos,
         })
     })
@@ -725,10 +729,6 @@ async fn handle_batch_utxos(
     Json(req): Json<BatchUtxosRequest>,
 ) -> Result<Json<BatchUtxosResponse>> {
     check_limiter(&state.general_limiter, addr)?;
-    let _scan_permit = state
-        .utxo_scan_permits
-        .try_acquire()
-        .map_err(|_| GatewayError::RateLimited)?;
     if req.addresses.is_empty() || req.addresses.len() > MAX_BATCH_ADDRESSES {
         return Err(GatewayError::BadRequest(format!(
             "addresses count must be in 1..={MAX_BATCH_ADDRESSES}"
@@ -746,37 +746,44 @@ async fn handle_batch_utxos(
         parsed_addrs.push(parsed);
     }
 
+    let scan_permit = Arc::clone(&state.utxo_scan_permits)
+        .try_acquire_owned()
+        .map_err(|_| GatewayError::RateLimited)?;
+
     let eng_c = Arc::clone(&state.engine);
     let resp = tokio::task::spawn_blocking(move || {
-        let eng = eng_c
-            .lock()
-            .map_err(|_| GatewayError::Internal("engine lock".into()))?;
-        let node_net = eng.network();
-        let mut script_hashes = std::collections::HashSet::with_capacity(parsed_addrs.len());
-        for a in &parsed_addrs {
-            if a.network() != node_net {
-                return Err(GatewayError::BadRequest(format!(
-                    "address belongs to {:?}, node runs {node_net:?}",
-                    a.network()
-                )));
+        let _scan_permit = scan_permit;
+        // Brief lock only to verify network & clone Arc<redb::Database>; tip + UTXO scan run
+        // atomically in ONE lock-free redb MVCC read transaction!
+        let (node_net, maturity, script_hashes, store) = {
+            let eng = eng_c
+                .lock()
+                .map_err(|_| GatewayError::Internal("engine lock".into()))?;
+            let node_net = eng.network();
+            let mut script_hashes = std::collections::HashSet::with_capacity(parsed_addrs.len());
+            for a in &parsed_addrs {
+                if a.network() != node_net {
+                    return Err(GatewayError::BadRequest(format!(
+                        "address belongs to {:?}, node runs {node_net:?}",
+                        a.network()
+                    )));
+                }
+                script_hashes.insert(a.script_hash());
             }
-            script_hashes.insert(a.script_hash());
-        }
+            (
+                node_net,
+                eng.chain.params().coinbase_maturity,
+                script_hashes,
+                eng.chain.store().clone(),
+            )
+        };
 
-        let (_, tip_height, _) = eng
-            .chain
-            .tip_info()
-            .map_err(|e| GatewayError::Internal(e.to_string()))?;
-        let maturity = eng.chain.params().coinbase_maturity;
-        let raw_utxos = eng
-            .chain
-            .store()
-            .list_utxos_for_scripts_limited(&script_hashes, MAX_UTXOS_RETURNED + 1)
+        let (tip_hash, tip_height, page) = store
+            .scan_utxos_at_tip_for_scripts_with_totals(&script_hashes, maturity, MAX_UTXOS_RETURNED)
             .map_err(|e| GatewayError::Internal(e.to_string()))?;
 
-        let truncated = raw_utxos.len() > MAX_UTXOS_RETURNED;
-        let mut utxos = Vec::with_capacity(raw_utxos.len().min(MAX_UTXOS_RETURNED));
-        for (op, entry) in raw_utxos.into_iter().take(MAX_UTXOS_RETURNED) {
+        let mut utxos = Vec::with_capacity(page.utxos.len());
+        for (op, entry) in page.utxos {
             let mature = !entry.is_coinbase || tip_height >= entry.height.saturating_add(maturity);
             utxos.push(BatchUtxoItem {
                 txid: op.txid.to_hex(),
@@ -792,8 +799,12 @@ async fn handle_batch_utxos(
         Ok::<_, GatewayError>(BatchUtxosResponse {
             network: format!("{node_net:?}"),
             tip_height,
+            tip_hash: tip_hash.to_hex(),
             coinbase_maturity: maturity,
-            truncated,
+            truncated: page.truncated,
+            total_utxo_count: page.total_utxo_count,
+            spendable_qbits: page.spendable_qbits,
+            immature_qbits: page.immature_qbits,
             utxos,
         })
     })
