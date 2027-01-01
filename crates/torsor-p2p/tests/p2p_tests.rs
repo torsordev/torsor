@@ -522,3 +522,107 @@ async fn p2p_getaddr_gossip_discovery_and_seed_auto_reconnect() {
     node_c.shutdown();
     node_a_reborn.shutdown();
 }
+
+#[tokio::test]
+async fn multi_batch_ibd_100_blocks_and_deep_reorg_over_32_blocks() {
+    let dir = tempdir().unwrap();
+
+    let make_engine = |name: &str| {
+        let chain = ChainState::open(
+            dir.path().join(format!("{name}.redb")),
+            ChainParams::devnet(),
+        )
+        .unwrap();
+        Arc::new(Mutex::new(SharedChainEngine::new(chain)))
+    };
+
+    let cfg = || P2pConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        tor_socks5_proxy: None,
+        allow_future_timestamps_for_tests: true,
+        allow_local_gossip_for_tests: false,
+    };
+
+    let eng_seed = make_engine("ibd_seed");
+    let eng_sync = make_engine("ibd_sync");
+    let eng_fork = make_engine("ibd_fork");
+
+    // 1. Seed mines 100 blocks (> 3 * MAX_GETBLOCKS_COUNT = 96) locally.
+    let mut ts = eng_seed
+        .lock()
+        .unwrap()
+        .chain
+        .params()
+        .genesis_block
+        .header
+        .timestamp
+        + 60;
+    let seed_miner = sha3_384(b"seed-ibd-100");
+    for _ in 1..=100 {
+        let mut eng = eng_seed.lock().unwrap();
+        let b = eng.chain.mine_next_block(seed_miner, vec![], ts).unwrap();
+        eng.admit_block(&b, ts).unwrap();
+        ts += 60;
+    }
+    let seed_tip = eng_seed.lock().unwrap().chain.tip_info().unwrap().0;
+
+    let node_seed = P2pNode::start(Arc::clone(&eng_seed), cfg()).await.unwrap();
+    let node_sync = P2pNode::start(Arc::clone(&eng_sync), cfg()).await.unwrap();
+
+    // 2. Fresh node syncs all 100 blocks from #0 using queued + pipelined IBD.
+    node_sync
+        .connect_peer(&node_seed.local_addr.to_string())
+        .await
+        .unwrap();
+    for _ in 0..300 {
+        if eng_sync.lock().unwrap().chain.tip_info().unwrap().1 >= 100 {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(eng_sync.lock().unwrap().chain.tip_info().unwrap().1, 100);
+    assert_eq!(
+        eng_sync.lock().unwrap().chain.tip_info().unwrap().0,
+        seed_tip
+    );
+
+    // 3. Competing fork node mines 40 blocks on a lighter fork, then connects to 100-block seed:
+    //    depth 40 > MAX_GETBLOCKS_COUNT (32) proves queued side-branch draining never stalls!
+    let mut ts_f = eng_fork
+        .lock()
+        .unwrap()
+        .chain
+        .params()
+        .genesis_block
+        .header
+        .timestamp
+        + 61;
+    let fork_miner = sha3_384(b"fork-reorg-40");
+    for _ in 1..=40 {
+        let mut eng = eng_fork.lock().unwrap();
+        let b = eng.chain.mine_next_block(fork_miner, vec![], ts_f).unwrap();
+        eng.admit_block(&b, ts_f).unwrap();
+        ts_f += 60;
+    }
+
+    let node_fork = P2pNode::start(Arc::clone(&eng_fork), cfg()).await.unwrap();
+    node_fork
+        .connect_peer(&node_seed.local_addr.to_string())
+        .await
+        .unwrap();
+    for _ in 0..300 {
+        if eng_fork.lock().unwrap().chain.tip_info().unwrap().0 == seed_tip {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(eng_fork.lock().unwrap().chain.tip_info().unwrap().1, 100);
+    assert_eq!(
+        eng_fork.lock().unwrap().chain.tip_info().unwrap().0,
+        seed_tip
+    );
+
+    node_seed.shutdown();
+    node_sync.shutdown();
+    node_fork.shutdown();
+}

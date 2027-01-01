@@ -1,15 +1,17 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::{sleep, timeout};
-use torsor_consensus::{BlockAcceptStatus, ConsensusError, hash_meets_target};
-use torsor_core::{Block, Transaction};
+use torsor_consensus::{
+    BlockAcceptStatus, ConsensusError, U384, compact_to_target, hash_meets_target,
+};
+use torsor_core::Block;
 use torsor_crypto::{Hash384, Network};
 
 use crate::compact::{CompactBlock, ReconstructOutcome};
@@ -18,19 +20,40 @@ use crate::discovery::{
     PeerBook, default_seed_peers,
 };
 pub use crate::engine::SharedChainEngine;
-use crate::engine::{InboundIpLimiter, PeerCompactCache, PeerRegistry};
+use crate::engine::{InboundIpLimiter, PeerCompactCache, PeerRegistry, PendingBlockQueue};
 use crate::error::{P2pError, Result};
 use crate::tls::{PqcTlsIdentity, verify_negotiated_pqc};
 use crate::tor::{PeerEndpoint, connect_via_socks5};
 use crate::wire::{
     IDLE_HEADER_TIMEOUT, IO_TIMEOUT, MAX_GETBLOCKS_COUNT, MAX_HANDSHAKE_FRAME_BYTES,
-    MAX_P2P_FRAME_BYTES, P2P_PROTOCOL_VERSION, WireMessage, read_frame, write_frame,
+    MAX_HEADERS_PER_MSG, MAX_P2P_FRAME_BYTES, P2P_PROTOCOL_VERSION, WireMessage, read_frame,
+    write_frame,
 };
 
 const PEER_CHANNEL_CAP: usize = 64;
+const BULK_SEND_QUEUE_CAP: usize = 64;
 const MAX_INBOUND_PEERS: usize = 64;
-const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const INBOUND_HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const OUTBOUND_HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(20);
+const KEEPALIVE_PING_BASE_SECS: u64 = 45;
+const KEEPALIVE_PING_JITTER_SECS: u64 = 15;
+const IBD_REFILL_THRESHOLD: usize = MAX_GETBLOCKS_COUNT / 2;
+const MAX_IN_FLIGHT_BLOCKS: usize = MAX_GETBLOCKS_COUNT + IBD_REFILL_THRESHOLD;
+const ORPHAN_GETHEADERS_COOLDOWN: Duration = Duration::from_secs(5);
+const GETHEADERS_BURST_TOKENS: u32 = 8;
+const MAX_COMPACT_REORG_WINDOW: u64 = 64;
+const MAX_GETBLOCKTXN_INDICES: usize = 4_096;
 const USER_AGENT: &str = "torsor/0.1.0";
+
+/// Lazy bulk outbound items streamed one at a time by `writer_handle` (prevents 8 MiB channel buffering OOM).
+enum BulkSendTask {
+    Block(Hash384),
+    BlockTxn {
+        block_hash: Hash384,
+        indices: Vec<u32>,
+    },
+    Tx(Hash384),
+}
 
 /// Configuration for launching a `P2pNode`.
 #[derive(Debug, Clone)]
@@ -122,7 +145,7 @@ impl P2pNode {
                             let acceptor = id_clone.acceptor();
                             let tls_res = tokio::select! {
                                 _ = sd_rx.recv() => return,
-                                res = timeout(HANDSHAKE_IO_TIMEOUT, acceptor.accept(tcp)) => res,
+                                res = timeout(INBOUND_HANDSHAKE_IO_TIMEOUT, acceptor.accept(tcp)) => res,
                             };
                             let Ok(Ok(tls_stream)) = tls_res else {
                                 return;
@@ -344,7 +367,7 @@ impl P2pNode {
         };
         let tls_stream = tokio::select! {
             _ = sd_rx.recv() => return Err(P2pError::Disconnected),
-            res = timeout(HANDSHAKE_IO_TIMEOUT, connector.connect(PqcTlsIdentity::peer_server_name(), tcp)) => {
+            res = timeout(OUTBOUND_HANDSHAKE_IO_TIMEOUT, connector.connect(PqcTlsIdentity::peer_server_name(), tcp)) => {
                 res.map_err(|_| P2pError::Tls("TLS 1.3 handshake timed out".into()))?
                     .map_err(|e| P2pError::Tls(e.to_string()))?
             }
@@ -364,7 +387,9 @@ impl P2pNode {
         };
 
         tokio::spawn(async move {
-            let _ = run_peer_session(tls_stream, ctx, sd_rx, Some(guard)).await;
+            if let Err(err) = run_peer_session(tls_stream, ctx, sd_rx, Some(guard)).await {
+                log_p2p_debug(0, true, "outbound_session", &err);
+            }
         });
 
         Ok(())
@@ -436,12 +461,44 @@ struct SessionSharedCtx {
 
 struct PeerSessionState {
     pending_compact: PeerCompactCache,
-    in_flight_blocks: HashSet<Hash384>,
-    in_flight_since: Option<Instant>,
+    pending_blocks: PendingBlockQueue,
+    in_flight_blocks: HashMap<Hash384, Instant>,
+    pending_ping: Arc<Mutex<Option<(u64, Instant)>>>,
+    max_target: U384,
+    more_headers_expected: bool,
+    last_orphan_getheaders: Option<Instant>,
+    getheaders_tokens: u32,
+    getheaders_refill_at: Instant,
     is_outbound: bool,
     getaddr_served: u8,
     addr_msgs_received: u8,
     new_addrs_ingested: usize,
+}
+
+impl PeerSessionState {
+    fn has_stalled_in_flight(&self, now: Instant) -> bool {
+        self.in_flight_blocks
+            .values()
+            .any(|&requested_at| now.saturating_duration_since(requested_at) >= IO_TIMEOUT)
+    }
+
+    fn take_getheaders_token(&mut self, now: Instant) -> bool {
+        let elapsed_secs = now
+            .saturating_duration_since(self.getheaders_refill_at)
+            .as_secs();
+        if elapsed_secs > 0 {
+            self.getheaders_tokens = self
+                .getheaders_tokens
+                .saturating_add(elapsed_secs.min(u64::from(GETHEADERS_BURST_TOKENS)) as u32)
+                .min(GETHEADERS_BURST_TOKENS);
+            self.getheaders_refill_at = now;
+        }
+        if self.getheaders_tokens == 0 {
+            return false;
+        }
+        self.getheaders_tokens -= 1;
+        true
+    }
 }
 
 async fn run_peer_session<S>(
@@ -455,19 +512,20 @@ where
 {
     let is_outbound = outbound_guard.is_some();
     let eng_c = Arc::clone(&ctx.engine);
-    let (network, genesis_hash, tip_height) = tokio::task::spawn_blocking(move || {
+    let (network, genesis_hash, tip_height, max_target) = tokio::task::spawn_blocking(move || {
         let eng = eng_c
             .lock()
             .map_err(|_| P2pError::Protocol("engine lock poisoned".into()))?;
         let (_, height, _) = eng.chain.tip_info()?;
-        Ok::<_, P2pError>((eng.network(), eng.genesis_hash(), height))
+        let max_target = compact_to_target(eng.chain.params().max_target_bits)?;
+        Ok::<_, P2pError>((eng.network(), eng.genesis_hash(), height, max_target))
     })
     .await
     .map_err(|_| P2pError::Protocol("blocking task panicked".into()))??;
 
     let (mut reader, mut writer) = tokio::io::split(stream);
 
-    // 1. Handshake with strict 4 KiB frame cap, short timeout, and self-connection nonce check.
+    // 1. Handshake with strict 4 KiB frame cap, single total deadline, shutdown check, and self-connection nonce.
     let my_version = WireMessage::Version {
         protocol_version: P2P_PROTOCOL_VERSION,
         network,
@@ -477,56 +535,71 @@ where
         user_agent: USER_AGENT.to_string(),
     };
 
-    let (remote_tip_height, remote_nonce) = if is_outbound {
-        write_frame(&mut writer, network, &my_version).await?;
-        let peer_ver = read_frame(
-            &mut reader,
-            network,
-            MAX_HANDSHAKE_FRAME_BYTES,
-            HANDSHAKE_IO_TIMEOUT,
-        )
-        .await?;
-        let parsed = validate_peer_version(peer_ver, network, genesis_hash, ctx.session_nonce);
-        if matches!(parsed, Err(P2pError::Protocol(ref m)) if m.contains("self-connection"))
-            && let Some(guard) = outbound_guard.as_ref()
-            && let Ok(mut book) = ctx.peer_book.lock()
-        {
-            book.mark_self_endpoint(guard.canonical_key());
-        }
-        let pair = parsed?;
-        write_frame(&mut writer, network, &WireMessage::VerAck).await?;
-        match read_frame(
-            &mut reader,
-            network,
-            MAX_HANDSHAKE_FRAME_BYTES,
-            HANDSHAKE_IO_TIMEOUT,
-        )
-        .await?
-        {
-            WireMessage::VerAck => pair,
-            _ => return Err(P2pError::Protocol("expected VerAck".into())),
-        }
+    let handshake_timeout = if is_outbound {
+        OUTBOUND_HANDSHAKE_IO_TIMEOUT
     } else {
-        let peer_ver = read_frame(
-            &mut reader,
-            network,
-            MAX_HANDSHAKE_FRAME_BYTES,
-            HANDSHAKE_IO_TIMEOUT,
-        )
-        .await?;
-        let pair = validate_peer_version(peer_ver, network, genesis_hash, ctx.session_nonce)?;
-        write_frame(&mut writer, network, &my_version).await?;
-        write_frame(&mut writer, network, &WireMessage::VerAck).await?;
-        match read_frame(
-            &mut reader,
-            network,
-            MAX_HANDSHAKE_FRAME_BYTES,
-            HANDSHAKE_IO_TIMEOUT,
-        )
-        .await?
-        {
-            WireMessage::VerAck => pair,
-            _ => return Err(P2pError::Protocol("expected VerAck".into())),
+        INBOUND_HANDSHAKE_IO_TIMEOUT
+    };
+
+    let handshake_fut = async {
+        if is_outbound {
+            write_frame(&mut writer, network, &my_version).await?;
+            let peer_ver = read_frame(
+                &mut reader,
+                network,
+                MAX_HANDSHAKE_FRAME_BYTES,
+                handshake_timeout,
+            )
+            .await?;
+            let parsed = validate_peer_version(peer_ver, network, genesis_hash, ctx.session_nonce);
+            if matches!(parsed, Err(P2pError::Protocol(ref m)) if m.contains("self-connection"))
+                && let Some(guard) = outbound_guard.as_ref()
+                && let Ok(mut book) = ctx.peer_book.lock()
+            {
+                book.mark_self_endpoint(guard.canonical_key());
+            }
+            let pair = parsed?;
+            write_frame(&mut writer, network, &WireMessage::VerAck).await?;
+            match read_frame(
+                &mut reader,
+                network,
+                MAX_HANDSHAKE_FRAME_BYTES,
+                handshake_timeout,
+            )
+            .await?
+            {
+                WireMessage::VerAck => Ok(pair),
+                _ => Err(P2pError::Protocol("expected VerAck".into())),
+            }
+        } else {
+            let peer_ver = read_frame(
+                &mut reader,
+                network,
+                MAX_HANDSHAKE_FRAME_BYTES,
+                handshake_timeout,
+            )
+            .await?;
+            let pair = validate_peer_version(peer_ver, network, genesis_hash, ctx.session_nonce)?;
+            write_frame(&mut writer, network, &my_version).await?;
+            write_frame(&mut writer, network, &WireMessage::VerAck).await?;
+            match read_frame(
+                &mut reader,
+                network,
+                MAX_HANDSHAKE_FRAME_BYTES,
+                handshake_timeout,
+            )
+            .await?
+            {
+                WireMessage::VerAck => Ok(pair),
+                _ => Err(P2pError::Protocol("expected VerAck".into())),
+            }
+        }
+    };
+
+    let (remote_tip_height, remote_nonce) = tokio::select! {
+        _ = shutdown_rx.recv() => return Err(P2pError::Disconnected),
+        res = timeout(handshake_timeout, handshake_fut) => {
+            res.map_err(|_| P2pError::Protocol("handshake timed out".into()))??
         }
     };
     let _ = remote_nonce;
@@ -536,16 +609,90 @@ where
     }
 
     let (out_tx, mut out_rx) = mpsc::channel::<WireMessage>(PEER_CHANNEL_CAP);
+    let (bulk_tx, mut bulk_rx) = mpsc::channel::<BulkSendTask>(BULK_SEND_QUEUE_CAP);
+    let (writer_dead_tx, mut writer_dead_rx) = oneshot::channel::<()>();
+    let pending_ping: Arc<Mutex<Option<(u64, Instant)>>> = Arc::new(Mutex::new(None));
     let session_id = ctx
         .peers
         .lock()
         .map_err(|_| P2pError::Protocol("peer registry poisoned".into()))?
         .register(out_tx.clone());
 
+    let writer_engine = Arc::clone(&ctx.engine);
+    let writer_ping = Arc::clone(&pending_ping);
+    let keepalive_secs =
+        KEEPALIVE_PING_BASE_SECS + (random_u64()? % KEEPALIVE_PING_JITTER_SECS.max(1));
+    let keepalive_period = Duration::from_secs(keepalive_secs);
     let writer_handle = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            if write_frame(&mut writer, network, &msg).await.is_err() {
-                break;
+        let _dead_signal = writer_dead_tx;
+        let mut keepalive = tokio::time::interval_at(
+            tokio::time::Instant::now() + keepalive_period,
+            keepalive_period,
+        );
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                maybe_msg = out_rx.recv() => {
+                    let Some(msg) = maybe_msg else {
+                        break;
+                    };
+                    if let Err(err) = write_frame(&mut writer, network, &msg).await {
+                        log_p2p_debug(session_id, is_outbound, "write_frame", &err);
+                        break;
+                    }
+                    keepalive.reset();
+                }
+                maybe_bulk = bulk_rx.recv() => {
+                    let Some(task) = maybe_bulk else {
+                        break;
+                    };
+                    let msg_opt = match load_bulk_wire_message(&writer_engine, task).await {
+                        Ok(opt) => opt,
+                        Err(err) => {
+                            log_p2p_debug(session_id, is_outbound, "load_bulk_message", &err);
+                            break;
+                        }
+                    };
+                    let Some(msg) = msg_opt else {
+                        continue;
+                    };
+                    if let Err(err) = write_frame(&mut writer, network, &msg).await {
+                        log_p2p_debug(session_id, is_outbound, "write_bulk_frame", &err);
+                        break;
+                    }
+                    keepalive.reset();
+                }
+                _ = keepalive.tick() => {
+                    // Fail closed if a prior keepalive Ping went unanswered past IO_TIMEOUT.
+                    let now = Instant::now();
+                    let stale_unanswered = writer_ping
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g)
+                        .is_some_and(|(_, sent_at)| now.saturating_duration_since(sent_at) >= IO_TIMEOUT);
+                    if stale_unanswered {
+                        log_p2p_debug(
+                            session_id,
+                            is_outbound,
+                            "keepalive_pong_timeout",
+                            &P2pError::Protocol("peer did not answer keepalive Ping".into()),
+                        );
+                        break;
+                    }
+                    let Ok(nonce) = random_u64() else {
+                        break;
+                    };
+                    if let Ok(mut guard) = writer_ping.lock()
+                        && guard.is_none()
+                    {
+                        *guard = Some((nonce, now));
+                    }
+                    if let Err(err) = write_frame(&mut writer, network, &WireMessage::Ping(nonce)).await {
+                        log_p2p_debug(session_id, is_outbound, "keepalive_ping", &err);
+                        break;
+                    }
+                }
             }
         }
     });
@@ -591,8 +738,14 @@ where
 
     let mut session = PeerSessionState {
         pending_compact: PeerCompactCache::new(Arc::clone(&ctx.global_compact_bytes)),
-        in_flight_blocks: HashSet::new(),
-        in_flight_since: None,
+        pending_blocks: PendingBlockQueue::default(),
+        in_flight_blocks: HashMap::new(),
+        pending_ping,
+        max_target,
+        more_headers_expected: false,
+        last_orphan_getheaders: None,
+        getheaders_tokens: GETHEADERS_BURST_TOKENS,
+        getheaders_refill_at: Instant::now(),
         is_outbound,
         getaddr_served: 0,
         addr_msgs_received: 0,
@@ -601,14 +754,24 @@ where
 
     if init_ok {
         loop {
+            let read_timeout = if session.in_flight_blocks.is_empty() {
+                IDLE_HEADER_TIMEOUT
+            } else {
+                IO_TIMEOUT
+            };
             tokio::select! {
                 _ = shutdown_rx.recv() => break,
-                frame = read_frame(&mut reader, network, MAX_P2P_FRAME_BYTES, IDLE_HEADER_TIMEOUT) => {
+                _ = &mut writer_dead_rx => break,
+                frame = read_frame(&mut reader, network, MAX_P2P_FRAME_BYTES, read_timeout) => {
                     let msg = match frame {
                         Ok(m) => m,
-                        Err(_) => break,
+                        Err(err) => {
+                            log_p2p_debug(session_id, is_outbound, "read_frame", &err);
+                            break;
+                        }
                     };
-                    if handle_wire_message(msg, session_id, &ctx, &out_tx, &mut session).await.is_err() {
+                    if let Err(err) = handle_wire_message(msg, session_id, &ctx, &out_tx, &bulk_tx, &mut session).await {
+                        log_p2p_debug(session_id, is_outbound, "handle_wire_message", &err);
                         break;
                     }
                 }
@@ -620,6 +783,7 @@ where
         reg.unregister(session_id);
     }
     drop(out_tx);
+    drop(bulk_tx);
     writer_handle.abort();
     Ok(())
 }
@@ -676,13 +840,31 @@ async fn handle_wire_message(
     session_id: u64,
     ctx: &SessionSharedCtx,
     out_tx: &mpsc::Sender<WireMessage>,
+    bulk_tx: &mpsc::Sender<BulkSendTask>,
     session: &mut PeerSessionState,
 ) -> Result<()> {
-    session.pending_compact.evict_expired(Instant::now());
+    let now = Instant::now();
+    session.pending_compact.evict_expired(now);
+    if !matches!(msg, WireMessage::Block(_)) && session.has_stalled_in_flight(now) {
+        return Err(P2pError::Protocol(
+            "peer stalled in-flight block request".into(),
+        ));
+    }
 
     match msg {
         WireMessage::Ping(n) => send_msg(out_tx, WireMessage::Pong(n)).await?,
-        WireMessage::Pong(_) | WireMessage::VerAck | WireMessage::Version { .. } => {}
+        WireMessage::Pong(n) => {
+            if let Ok(mut guard) = session.pending_ping.lock()
+                && guard.is_some_and(|(expected, _)| expected == n)
+            {
+                *guard = None;
+            }
+        }
+        WireMessage::VerAck | WireMessage::Version { .. } => {
+            return Err(P2pError::Protocol(
+                "unexpected handshake message after VerAck".into(),
+            ));
+        }
 
         WireMessage::GetAddr => {
             // Serve GetAddr at most once and ONLY on inbound connections (anti-amplification).
@@ -712,6 +894,9 @@ async fn handle_wire_message(
         }
 
         WireMessage::GetHeaders { locator, stop_hash } => {
+            if !session.take_getheaders_token(now) {
+                return Ok(());
+            }
             let eng_c = Arc::clone(&ctx.engine);
             let headers = tokio::task::spawn_blocking(move || {
                 let eng = eng_c
@@ -727,64 +912,93 @@ async fn handle_wire_message(
         }
 
         WireMessage::Headers(headers) => {
-            if session
-                .in_flight_since
-                .is_some_and(|t| t.elapsed() >= IO_TIMEOUT)
-            {
-                session.in_flight_blocks.clear();
-                session.in_flight_since = None;
+            if headers.is_empty() {
+                session.more_headers_expected = false;
+                return Ok(());
             }
-            let in_flight_snapshot = session.in_flight_blocks.clone();
+            // Pre-validate PoW, network max_target ceiling, and strict contiguity OUTSIDE ctx.engine lock.
+            let header_count = headers.len();
+            let first_prev = headers[0].prev_block_hash;
+            let mut validated_hashes = Vec::with_capacity(header_count);
+            for (idx, hdr) in headers.iter().enumerate() {
+                let target = compact_to_target(hdr.bits)?;
+                if target > session.max_target {
+                    return Err(P2pError::Protocol(
+                        "header bits exceed network max target".into(),
+                    ));
+                }
+                let h = hdr.block_hash();
+                if !hash_meets_target(&h, hdr.bits)? {
+                    return Err(P2pError::Protocol("header failed PoW check".into()));
+                }
+                if idx > 0 && hdr.prev_block_hash != validated_hashes[idx - 1] {
+                    return Err(P2pError::Protocol("non-contiguous headers batch".into()));
+                }
+                validated_hashes.push(h);
+            }
+
+            let in_flight_snapshot: HashSet<Hash384> =
+                session.in_flight_blocks.keys().copied().collect();
+            let mut pending = std::mem::take(&mut session.pending_blocks);
             let eng_c = Arc::clone(&ctx.engine);
-            let missing = tokio::task::spawn_blocking(move || {
-                let eng = eng_c
-                    .lock()
-                    .map_err(|_| P2pError::Protocol("lock".into()))?;
-                let mut seen = HashSet::new();
-                let mut req = Vec::new();
-                for hdr in headers {
-                    let h = hdr.block_hash();
-                    if seen.insert(h)
-                        && !in_flight_snapshot.contains(&h)
-                        && eng.chain.store().get_header(&h)?.is_none()
-                        && !eng.chain.store().is_marked_invalid(&h)?
-                    {
-                        req.push(h);
-                        if req.len() >= MAX_GETBLOCKS_COUNT {
-                            break;
+            let (pending, res) = tokio::task::spawn_blocking(move || {
+                let eng = match eng_c.lock() {
+                    Ok(g) => g,
+                    Err(_) => return (pending, Err(P2pError::Protocol("lock".into()))),
+                };
+                // Anchor check prevents unanchored headers from poisoning PendingBlockQueue.
+                let prev_in_store = match eng.chain.store().get_header(&first_prev) {
+                    Ok(opt) => opt.is_some(),
+                    Err(e) => return (pending, Err(P2pError::Consensus(e))),
+                };
+                let anchored = prev_in_store
+                    || in_flight_snapshot.contains(&first_prev)
+                    || pending.contains(&first_prev);
+                if !anchored {
+                    return (pending, Ok((false, false)));
+                }
+                let mut truncated = false;
+                for h in validated_hashes {
+                    if in_flight_snapshot.contains(&h) || pending.contains(&h) {
+                        continue;
+                    }
+                    if pending.is_full() {
+                        truncated = true;
+                        break;
+                    }
+                    match (
+                        eng.chain.store().get_header(&h),
+                        eng.chain.store().is_marked_invalid(&h),
+                    ) {
+                        (Ok(None), Ok(false)) => {
+                            let _ = pending.push_unique(h);
                         }
+                        (Ok(_), Ok(_)) => {}
+                        (Err(e), _) | (_, Err(e)) => return (pending, Err(P2pError::Consensus(e))),
                     }
                 }
-                Ok::<_, P2pError>(req)
+                (pending, Ok((true, truncated)))
             })
             .await
-            .map_err(|_| P2pError::Protocol("blocking task panicked".into()))??;
-            if !missing.is_empty() {
-                for &h in &missing {
-                    session.in_flight_blocks.insert(h);
-                }
-                session.in_flight_since = Some(Instant::now());
-                send_msg(out_tx, WireMessage::GetBlocks(missing)).await?;
+            .map_err(|_| P2pError::Protocol("blocking task panicked".into()))?;
+            session.pending_blocks = pending;
+            let (anchored, truncated) = res?;
+            if anchored {
+                session.more_headers_expected = truncated || header_count >= MAX_HEADERS_PER_MSG;
+                maybe_dispatch_queued_blocks(ctx, out_tx, session).await?;
             }
         }
 
         WireMessage::GetBlocks(hashes) => {
+            // Enqueue 48-byte hashes into dedicated bulk writer queue (lazy 1-block-at-a-time streaming,
+            // zero 8 MiB buffering in RAM, and non-blocking try_send prevents bidirectional deadlocks).
             let mut seen = HashSet::new();
             for h in hashes {
                 if !seen.insert(h) {
                     continue;
                 }
-                let eng_c = Arc::clone(&ctx.engine);
-                let blk_opt = tokio::task::spawn_blocking(move || {
-                    let eng = eng_c
-                        .lock()
-                        .map_err(|_| P2pError::Protocol("lock".into()))?;
-                    Ok::<_, P2pError>(eng.chain.store().get_block(&h)?)
-                })
-                .await
-                .map_err(|_| P2pError::Protocol("blocking task panicked".into()))??;
-                if let Some(blk) = blk_opt {
-                    send_msg(out_tx, WireMessage::Block(Box::new(blk))).await?;
+                if bulk_tx.try_send(BulkSendTask::Block(h)).is_err() {
+                    break;
                 }
             }
         }
@@ -801,6 +1015,11 @@ async fn handle_wire_message(
             block_hash,
             indices,
         } => {
+            if indices.len() > MAX_GETBLOCKTXN_INDICES {
+                return Err(P2pError::Protocol(
+                    "GetBlockTxn requested too many transaction indices".into(),
+                ));
+            }
             let mut prev: Option<u32> = None;
             for &idx in &indices {
                 if let Some(p) = prev
@@ -812,44 +1031,10 @@ async fn handle_wire_message(
                 }
                 prev = Some(idx);
             }
-
-            let eng_c = Arc::clone(&ctx.engine);
-            let txs_opt = tokio::task::spawn_blocking(move || {
-                let eng = eng_c
-                    .lock()
-                    .map_err(|_| P2pError::Protocol("lock".into()))?;
-                let Some(blk) = eng.chain.store().get_block(&block_hash)? else {
-                    return Ok::<_, P2pError>(None);
-                };
-                if indices.len() > blk.transactions.len() {
-                    return Err(P2pError::Protocol(
-                        "GetBlockTxn requested more indices than block tx count".into(),
-                    ));
-                }
-                let mut total_bytes: usize = 64;
-                let mut out = Vec::with_capacity(indices.len());
-                for idx in indices {
-                    let tx = blk.transactions.get(idx as usize).ok_or_else(|| {
-                        P2pError::Protocol("GetBlockTxn index out of range".into())
-                    })?;
-                    let sz = tx.serialized_size();
-                    total_bytes = total_bytes.saturating_add(sz + 9);
-                    if total_bytes > MAX_P2P_FRAME_BYTES {
-                        return Err(P2pError::FrameTooLarge {
-                            actual: total_bytes,
-                            max: MAX_P2P_FRAME_BYTES,
-                        });
-                    }
-                    out.push(tx.clone());
-                }
-                Ok(Some(out))
-            })
-            .await
-            .map_err(|_| P2pError::Protocol("blocking task panicked".into()))??;
-
-            if let Some(txs) = txs_opt {
-                send_msg(out_tx, WireMessage::BlockTxn { block_hash, txs }).await?;
-            }
+            let _ = bulk_tx.try_send(BulkSendTask::BlockTxn {
+                block_hash,
+                indices,
+            });
         }
 
         WireMessage::BlockTxn { block_hash, txs } => {
@@ -883,32 +1068,14 @@ async fn handle_wire_message(
         }
 
         WireMessage::GetTx(txids) => {
-            let eng_c = Arc::clone(&ctx.engine);
-            let txs = tokio::task::spawn_blocking(move || {
-                let eng = eng_c
-                    .lock()
-                    .map_err(|_| P2pError::Protocol("lock".into()))?;
-                let mut seen = HashSet::new();
-                let mut total_bytes: usize = 0;
-                let mut out: Vec<Transaction> = Vec::new();
-                for id in txids {
-                    if !seen.insert(id) {
-                        continue;
-                    }
-                    if let Some(entry) = eng.mempool.get(&id) {
-                        if total_bytes.saturating_add(entry.size_bytes) > MAX_P2P_FRAME_BYTES {
-                            break;
-                        }
-                        total_bytes += entry.size_bytes;
-                        out.push(entry.tx.clone());
-                    }
+            let mut seen = HashSet::new();
+            for id in txids {
+                if !seen.insert(id) {
+                    continue;
                 }
-                Ok::<_, P2pError>(out)
-            })
-            .await
-            .map_err(|_| P2pError::Protocol("blocking task panicked".into()))??;
-            for tx in txs {
-                send_msg(out_tx, WireMessage::Tx(Box::new(tx))).await?;
+                if bulk_tx.try_send(BulkSendTask::Tx(id)).is_err() {
+                    break;
+                }
             }
         }
 
@@ -948,6 +1115,12 @@ async fn handle_compact_block(
     session: &mut PeerSessionState,
 ) -> Result<()> {
     let block_hash = cb.header.block_hash();
+    let target = compact_to_target(cb.header.bits)?;
+    if target > session.max_target {
+        return Err(P2pError::Protocol(
+            "compact block bits exceed network max target".into(),
+        ));
+    }
     if !hash_meets_target(&block_hash, cb.header.bits).unwrap_or(false) {
         return Err(P2pError::Protocol("compact block failed PoW check".into()));
     }
@@ -962,14 +1135,15 @@ async fn handle_compact_block(
         {
             return Ok::<_, P2pError>(CompactPrecheck::Ignore);
         }
-        // Validate parent & exact consensus difficulty BEFORE hashing mempool (anti-CPU/OOM DoS).
-        let expected_bits = match eng.chain.next_difficulty_bits(&cb.header.prev_block_hash) {
-            Ok(b) => b,
-            Err(ConsensusError::UnknownParent(_)) => {
-                return Ok(CompactPrecheck::UnknownParent(eng.build_locator()?));
-            }
-            Err(e) => return Err(P2pError::Consensus(e)),
+        // Validate parent, tip proximity, and exact consensus difficulty BEFORE hashing mempool (anti-CPU/OOM DoS).
+        let (_, tip_height, _) = eng.chain.tip_info()?;
+        let Some(parent_rec) = eng.chain.store().get_header(&cb.header.prev_block_hash)? else {
+            return Ok(CompactPrecheck::UnknownParent(eng.build_locator()?));
         };
+        if tip_height.saturating_sub(parent_rec.height) > MAX_COMPACT_REORG_WINDOW {
+            return Ok(CompactPrecheck::Ignore);
+        }
+        let expected_bits = eng.chain.next_difficulty_bits(&cb.header.prev_block_hash)?;
         if cb.header.bits != expected_bits {
             return Err(P2pError::Protocol(
                 "compact block bits do not match expected consensus difficulty".into(),
@@ -985,6 +1159,17 @@ async fn handle_compact_block(
     match precheck {
         CompactPrecheck::Ignore => Ok(()),
         CompactPrecheck::UnknownParent(locator) => {
+            // Avoid redundant GetHeaders amplification while IBD is actively draining or within cooldown.
+            let now = Instant::now();
+            if !session.in_flight_blocks.is_empty()
+                || !session.pending_blocks.is_empty()
+                || session
+                    .last_orphan_getheaders
+                    .is_some_and(|t| now.saturating_duration_since(t) < ORPHAN_GETHEADERS_COOLDOWN)
+            {
+                return Ok(());
+            }
+            session.last_orphan_getheaders = Some(now);
             send_msg(
                 out_tx,
                 WireMessage::GetHeaders {
@@ -1036,9 +1221,20 @@ async fn process_received_block(
     session: &mut PeerSessionState,
 ) -> Result<()> {
     let received_hash = block.block_hash();
-    session.in_flight_blocks.remove(&received_hash);
-    if session.in_flight_blocks.is_empty() {
-        session.in_flight_since = None;
+    // Enforce network max_target + PoW BEFORE touching in-flight/pending queues or hitting UnknownParent.
+    let target = compact_to_target(block.header.bits)?;
+    if target > session.max_target || !hash_meets_target(&received_hash, block.header.bits)? {
+        return Err(P2pError::Protocol(
+            "peer sent block failing PoW check".into(),
+        ));
+    }
+
+    let now_inst = Instant::now();
+    let _ = session.in_flight_blocks.remove(&received_hash);
+    if session.has_stalled_in_flight(now_inst) {
+        return Err(P2pError::Protocol(
+            "peer stalled in-flight block request".into(),
+        ));
     }
 
     let now = if ctx.allow_future_for_tests {
@@ -1081,10 +1277,13 @@ async fn process_received_block(
             {
                 reg.broadcast(WireMessage::CompactBlock(cb), Some(from_peer));
             }
-            // Only request next header batch once all in-flight GetBlocks have arrived (avoids IBD storms).
+            // Drain queued headers in pipelined GetBlocks waves before requesting more Headers.
+            maybe_dispatch_queued_blocks(ctx, out_tx, session).await?;
             if session.in_flight_blocks.is_empty()
+                && session.pending_blocks.is_empty()
                 && let Some(locator) = locator
             {
+                session.more_headers_expected = false;
                 send_msg(
                     out_tx,
                     WireMessage::GetHeaders {
@@ -1095,10 +1294,46 @@ async fn process_received_block(
                 .await?;
             }
         }
-        BlockAdmitOutcome::SideBranchOrDuplicate => {}
+        BlockAdmitOutcome::SideBranchOrDuplicate => {
+            // Keep draining queued IBD/reorg hashes even when side-branch or duplicate blocks arrive.
+            maybe_dispatch_queued_blocks(ctx, out_tx, session).await?;
+            if session.in_flight_blocks.is_empty()
+                && session.pending_blocks.is_empty()
+                && session.more_headers_expected
+            {
+                session.more_headers_expected = false;
+                let eng_c = Arc::clone(&ctx.engine);
+                if let Ok(Ok(locator)) = tokio::task::spawn_blocking(move || {
+                    let eng = eng_c
+                        .lock()
+                        .map_err(|_| P2pError::Protocol("lock".into()))?;
+                    eng.build_locator()
+                })
+                .await
+                {
+                    send_msg(
+                        out_tx,
+                        WireMessage::GetHeaders {
+                            locator,
+                            stop_hash: Hash384::ZERO,
+                        },
+                    )
+                    .await?;
+                }
+            }
+        }
         BlockAdmitOutcome::Orphan(Some(locator)) => {
+            let now = Instant::now();
+            if session
+                .last_orphan_getheaders
+                .is_some_and(|t| now.saturating_duration_since(t) < ORPHAN_GETHEADERS_COOLDOWN)
+            {
+                return Ok(());
+            }
+            session.last_orphan_getheaders = Some(now);
             session.in_flight_blocks.clear();
-            session.in_flight_since = None;
+            session.pending_blocks.clear();
+            session.more_headers_expected = false;
             send_msg(
                 out_tx,
                 WireMessage::GetHeaders {
@@ -1117,6 +1352,139 @@ async fn process_received_block(
     }
 
     Ok(())
+}
+
+async fn maybe_dispatch_queued_blocks(
+    ctx: &SessionSharedCtx,
+    out_tx: &mpsc::Sender<WireMessage>,
+    session: &mut PeerSessionState,
+) -> Result<()> {
+    let now = Instant::now();
+    if session.has_stalled_in_flight(now) {
+        return Err(P2pError::Protocol(
+            "peer stalled in-flight block request".into(),
+        ));
+    }
+    if session.pending_blocks.is_empty() || session.in_flight_blocks.len() > IBD_REFILL_THRESHOLD {
+        return Ok(());
+    }
+    let budget = MAX_IN_FLIGHT_BLOCKS
+        .saturating_sub(session.in_flight_blocks.len())
+        .min(MAX_GETBLOCKS_COUNT);
+    if budget == 0 {
+        return Ok(());
+    }
+
+    let in_flight_snapshot: HashSet<Hash384> = session.in_flight_blocks.keys().copied().collect();
+    let mut pending = std::mem::take(&mut session.pending_blocks);
+    let eng_c = Arc::clone(&ctx.engine);
+    let (pending, batch_res) = tokio::task::spawn_blocking(move || {
+        let eng = match eng_c.lock() {
+            Ok(g) => g,
+            Err(_) => return (pending, Err(P2pError::Protocol("lock".into()))),
+        };
+        let mut batch = Vec::with_capacity(budget);
+        while batch.len() < budget {
+            let Some(h) = pending.pop_front() else {
+                break;
+            };
+            if in_flight_snapshot.contains(&h) {
+                continue;
+            }
+            match (
+                eng.chain.store().get_header(&h),
+                eng.chain.store().is_marked_invalid(&h),
+            ) {
+                (Ok(None), Ok(false)) => batch.push(h),
+                (Ok(_), Ok(_)) => {}
+                (Err(e), _) | (_, Err(e)) => return (pending, Err(P2pError::Consensus(e))),
+            }
+        }
+        (pending, Ok(batch))
+    })
+    .await
+    .map_err(|_| P2pError::Protocol("blocking task panicked".into()))?;
+    session.pending_blocks = pending;
+    let batch = batch_res?;
+
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let dispatched_at = Instant::now();
+    for &h in &batch {
+        session.in_flight_blocks.insert(h, dispatched_at);
+    }
+    send_msg(out_tx, WireMessage::GetBlocks(batch)).await
+}
+
+async fn load_bulk_wire_message(
+    engine: &Arc<Mutex<SharedChainEngine>>,
+    task: BulkSendTask,
+) -> Result<Option<WireMessage>> {
+    let eng_c = Arc::clone(engine);
+    tokio::task::spawn_blocking(move || {
+        let eng = eng_c
+            .lock()
+            .map_err(|_| P2pError::Protocol("lock".into()))?;
+        match task {
+            BulkSendTask::Block(hash) => Ok(eng
+                .chain
+                .store()
+                .get_block(&hash)?
+                .map(|b| WireMessage::Block(Box::new(b)))),
+            BulkSendTask::BlockTxn {
+                block_hash,
+                indices,
+            } => {
+                let Some(blk) = eng.chain.store().get_block(&block_hash)? else {
+                    return Ok(None);
+                };
+                if indices.len() > blk.transactions.len() {
+                    return Err(P2pError::Protocol(
+                        "GetBlockTxn requested more indices than block tx count".into(),
+                    ));
+                }
+                let mut total_bytes: usize = 64;
+                let mut txs = Vec::with_capacity(indices.len());
+                for idx in indices {
+                    let tx = blk.transactions.get(idx as usize).ok_or_else(|| {
+                        P2pError::Protocol("GetBlockTxn index out of range".into())
+                    })?;
+                    let sz = tx.serialized_size();
+                    total_bytes = total_bytes.saturating_add(sz + 9);
+                    if total_bytes > MAX_P2P_FRAME_BYTES {
+                        return Err(P2pError::FrameTooLarge {
+                            actual: total_bytes,
+                            max: MAX_P2P_FRAME_BYTES,
+                        });
+                    }
+                    txs.push(tx.clone());
+                }
+                Ok(Some(WireMessage::BlockTxn { block_hash, txs }))
+            }
+            BulkSendTask::Tx(txid) => Ok(eng
+                .mempool
+                .get(&txid)
+                .map(|entry| WireMessage::Tx(Box::new(entry.tx.clone())))),
+        }
+    })
+    .await
+    .map_err(|_| P2pError::Protocol("blocking task panicked".into()))?
+}
+
+fn p2p_debug_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("TORSOR_P2P_DEBUG")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+    })
+}
+
+fn log_p2p_debug(session_id: u64, is_outbound: bool, phase: &str, err: &P2pError) {
+    if p2p_debug_enabled() {
+        eprintln!("[p2p-debug] session={session_id} outbound={is_outbound} {phase} err: {err}");
+    }
 }
 
 fn random_u64() -> Result<u64> {

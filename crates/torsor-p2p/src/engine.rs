@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,8 +17,10 @@ use crate::wire::{MAX_HEADERS_PER_MSG, WireMessage};
 
 pub(crate) const MAX_INBOUND_PER_IP: usize = 4;
 pub(crate) const MAX_PENDING_COMPACT_PER_PEER: usize = 8;
+pub(crate) const MAX_PENDING_COMPACT_BYTES_PER_PEER: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_GLOBAL_PENDING_COMPACT_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const PENDING_COMPACT_TTL: Duration = Duration::from_secs(60);
+pub(crate) const MAX_PENDING_BLOCK_QUEUE: usize = MAX_HEADERS_PER_MSG;
 
 /// Shared node consensus + mempool state accessible by `torsor-p2p`, `torsor-gateway`, and `torsor-node`.
 pub struct SharedChainEngine {
@@ -249,9 +251,10 @@ fn normalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Per-peer pending Compact Block map tied to a global byte budget across all active peers.
+/// Per-peer pending Compact Block map tied to both a per-peer byte cap and a global byte budget.
 pub(crate) struct PeerCompactCache {
     global_bytes: Arc<AtomicUsize>,
+    local_bytes: usize,
     entries: HashMap<Hash384, (Instant, usize, PartiallyReconstructedBlock)>,
 }
 
@@ -259,6 +262,7 @@ impl PeerCompactCache {
     pub(crate) fn new(global_bytes: Arc<AtomicUsize>) -> Self {
         Self {
             global_bytes,
+            local_bytes: 0,
             entries: HashMap::new(),
         }
     }
@@ -274,34 +278,46 @@ impl PeerCompactCache {
             }
         });
         if freed > 0 {
+            self.local_bytes = self.local_bytes.saturating_sub(freed);
             self.release_bytes(freed);
         }
     }
 
     pub(crate) fn insert(&mut self, hash: Hash384, partial: PartiallyReconstructedBlock) -> bool {
+        let now = Instant::now();
+        self.evict_expired(now);
         let size = partial.estimated_memory_bytes();
+        if size > MAX_PENDING_COMPACT_BYTES_PER_PEER {
+            return false;
+        }
         if let Some((_, old_size, _)) = self.entries.remove(&hash) {
+            self.local_bytes = self.local_bytes.saturating_sub(old_size);
             self.release_bytes(old_size);
         }
-        if self.entries.len() >= MAX_PENDING_COMPACT_PER_PEER
+        while (self.entries.len() >= MAX_PENDING_COMPACT_PER_PEER
+            || self.local_bytes.saturating_add(size) > MAX_PENDING_COMPACT_BYTES_PER_PEER)
             && let Some(&oldest_hash) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, (ts, _, _))| *ts)
                 .map(|(k, _)| k)
-            && let Some((_, old_size, _)) = self.entries.remove(&oldest_hash)
         {
-            self.release_bytes(old_size);
+            if let Some((_, old_size, _)) = self.entries.remove(&oldest_hash) {
+                self.local_bytes = self.local_bytes.saturating_sub(old_size);
+                self.release_bytes(old_size);
+            }
         }
         if !self.try_reserve_bytes(size) {
             return false;
         }
-        self.entries.insert(hash, (Instant::now(), size, partial));
+        self.local_bytes = self.local_bytes.saturating_add(size);
+        self.entries.insert(hash, (now, size, partial));
         true
     }
 
     pub(crate) fn remove(&mut self, hash: &Hash384) -> Option<PartiallyReconstructedBlock> {
         let (_, size, partial) = self.entries.remove(hash)?;
+        self.local_bytes = self.local_bytes.saturating_sub(size);
         self.release_bytes(size);
         Some(partial)
     }
@@ -349,6 +365,76 @@ impl Drop for PeerCompactCache {
         let total: usize = self.entries.values().map(|(_, b, _)| *b).sum();
         if total > 0 {
             self.release_bytes(total);
+        }
+    }
+}
+
+/// Bounded deduplicated FIFO queue of block hashes learned from `Headers` messages,
+/// letting IBD drain an entire 2,000-header reply in `MAX_GETBLOCKS_COUNT` waves
+/// instead of re-requesting 336 KiB of `Headers` every 32 blocks.
+#[derive(Default)]
+pub(crate) struct PendingBlockQueue {
+    queue: VecDeque<Hash384>,
+    set: HashSet<Hash384>,
+}
+
+impl PendingBlockQueue {
+    pub(crate) fn push_unique(&mut self, hash: Hash384) -> bool {
+        if self.queue.len() >= MAX_PENDING_BLOCK_QUEUE || !self.set.insert(hash) {
+            return false;
+        }
+        self.queue.push_back(hash);
+        true
+    }
+
+    pub(crate) fn pop_front(&mut self) -> Option<Hash384> {
+        let hash = self.queue.pop_front()?;
+        self.set.remove(&hash);
+        Some(hash)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.queue.clear();
+        self.set.clear();
+    }
+
+    pub(crate) fn contains(&self, hash: &Hash384) -> bool {
+        self.set.contains(hash)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.queue.len() >= MAX_PENDING_BLOCK_QUEUE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use torsor_crypto::sha3_384;
+
+    #[test]
+    fn pending_block_queue_deduplicates_and_enforces_cap() {
+        let mut q = PendingBlockQueue::default();
+        let h1 = sha3_384(b"b1");
+        let h2 = sha3_384(b"b2");
+        assert!(q.push_unique(h1));
+        assert!(!q.push_unique(h1));
+        assert!(q.push_unique(h2));
+        assert!(q.contains(&h1));
+        assert_eq!(q.pop_front(), Some(h1));
+        assert!(!q.contains(&h1));
+        assert!(q.push_unique(h1));
+        q.clear();
+        assert!(q.is_empty());
+
+        for i in 0..(MAX_PENDING_BLOCK_QUEUE + 50) {
+            let h = sha3_384(&i.to_le_bytes());
+            let pushed = q.push_unique(h);
+            assert_eq!(pushed, i < MAX_PENDING_BLOCK_QUEUE);
         }
     }
 }

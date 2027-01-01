@@ -57,7 +57,18 @@ impl PartiallyReconstructedBlock {
             .iter()
             .filter_map(|s| s.as_ref().map(Transaction::serialized_size))
             .sum();
-        BLOCK_HEADER_LEN + tx_bytes + self.slots.len().saturating_mul(64)
+        let slot_overhead = self
+            .slots
+            .len()
+            .saturating_mul(std::mem::size_of::<Option<Transaction>>());
+        let index_overhead = self
+            .missing_indices
+            .len()
+            .saturating_mul(std::mem::size_of::<u32>());
+        BLOCK_HEADER_LEN
+            .saturating_add(tx_bytes)
+            .saturating_add(slot_overhead)
+            .saturating_add(index_overhead)
     }
 
     /// Fill missing transaction slots from a peer's `BlockTxn` reply and verify Merkle commitments.
