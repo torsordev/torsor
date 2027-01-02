@@ -1541,7 +1541,7 @@ async fn process_received_block(
                         let eng = eng_c
                             .lock()
                             .map_err(|_| P2pError::Protocol("lock".into()))?;
-                        eng.build_locator()
+                        eng.build_locator_from(received_hash)
                     })
                     .await
                     {

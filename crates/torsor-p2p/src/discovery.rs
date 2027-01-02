@@ -33,14 +33,16 @@ const MAX_BACKOFF_SECS: u64 = 120;
 const MAX_BACKOFF_ENTRIES: usize = 2_048;
 
 /// Built-in default seed endpoints per network.
-/// Testnet ships with the verified Tor v3 bootstrap seed; Mainnet remains empty until Fair Launch freeze.
+/// Testnet and Mainnet ship with dedicated, independent Tor v3 bootstrap seeds.
 pub const fn default_seed_peers(network: Network) -> &'static [&'static str] {
     match network {
         Network::Devnet => &[],
         Network::Testnet => {
             &["e2pw5n65ukxqtb7r3atjidqywypzmitj6vx47irer7iyex4zzxjiv7qd.onion:18444"]
         }
-        Network::Mainnet => &[],
+        Network::Mainnet => {
+            &["7ex2kyqgvvbql6a4mvqyx46u6vybfmtlzbzcji4sonb2eiv3ftvklvid.onion:8444"]
+        }
     }
 }
 

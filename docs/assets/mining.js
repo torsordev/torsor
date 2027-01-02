@@ -8,7 +8,7 @@
       nav_repo: "Source code",
       nav_release: "v0.1.2-testnet",
       nav_pool: "Pool RPC",
-      hero_status: "Public Testnet active — Mainnet not launched yet (0% premine)",
+      hero_status: "Mainnet Fair Launch: 2027-01-04 18:00 UTC (0% premine) — Testnet live now",
       hero_title: "Mine a post-quantum Bitcoin-style chain from your CPU",
       hero_lead:
         "Torsor (TORS) is an open-source Proof-of-Work UTXO blockchain written from scratch in Rust around NIST Category 3 post-quantum cryptography: double SHA3-384, ML-DSA-65, SLH-DSA-192s vaults, and TLS 1.3 X25519MLKEM768 over Tor v3.",
@@ -22,9 +22,10 @@
       fact_sha: "v0.1.2-testnet source archive SHA-256",
       fact_supply: "Monetary rules",
       fact_supply_val: "21,000,000 TORS cap, 50 TORS/block, 100-block maturity, 0% premine",
-      fact_notice: "Testnet disclaimer",
+      fact_mainnet_seed: "Mainnet Tor v3 Seed (launches 2027-01-04 18:00 UTC)",
+      fact_notice: "Fair Launch schedule",
       fact_notice_val:
-        "Testnet coins (ttors1...) have zero monetary value. Mainnet launch will be announced at least 14 days in advance.",
+        "Testnet coins (ttors1...) have zero value. Mainnet Fair Launch: 2027-01-04 18:00 UTC (final Genesis anchored to a live Bitcoin block at 17:50 UTC in v1.0.0).",
       btn_copy: "Copy",
       btn_copied: "Copied",
       announce_copied: "Copied to clipboard.",
@@ -141,7 +142,7 @@
       nav_repo: "Code source",
       nav_release: "v0.1.2-testnet",
       nav_pool: "RPC Pool",
-      hero_status: "Testnet public actif — Mainnet non lancé (0 % pré-minage)",
+      hero_status: "Lancement Mainnet : 4 janv. 2027 à 18h00 UTC (0 % pré-minage) — Testnet actif",
       hero_title: "Minez une blockchain post-quantique façon Bitcoin depuis votre CPU",
       hero_lead:
         "Torsor (TORS) est une blockchain UTXO Proof-of-Work libre écrite de zéro en Rust autour de la cryptographie post-quantique NIST Catégorie 3 : double SHA3-384, ML-DSA-65, coffres-forts SLH-DSA-192s et TLS 1.3 X25519MLKEM768 sur Tor v3.",
@@ -155,9 +156,10 @@
       fact_sha: "SHA-256 de l'archive source v0.1.2-testnet",
       fact_supply: "Règles monétaires",
       fact_supply_val: "21 000 000 TORS max, 50 TORS/bloc, maturité 100 blocs, 0 % pré-minage",
-      fact_notice: "Avertissement Testnet",
+      fact_mainnet_seed: "Seed Tor v3 Mainnet (lancement 4 janv. 2027 18h00 UTC)",
+      fact_notice: "Calendrier Fair Launch",
       fact_notice_val:
-        "Les pièces Testnet (ttors1...) n'ont aucune valeur financière. Le lancement du Mainnet sera annoncé au moins 14 jours à l'avance.",
+        "Les pièces Testnet (ttors1...) n'ont aucune valeur financière. Fair Launch Mainnet : 4 janv. 2027 à 18h00 UTC (Genesis final ancré sur un bloc Bitcoin en direct à 17h50 UTC dans v1.0.0).",
       btn_copy: "Copier",
       btn_copied: "Copié",
       announce_copied: "Copié dans le presse-papiers.",

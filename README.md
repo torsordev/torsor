@@ -7,8 +7,8 @@
 - **0% Premine · 0% Founder/Dev Tax · 0% ICO/Presale** — 100% Proof-of-Work fair launch.
 - **No classical ECDSA/secp256k1, no classical-only TLS fallback, no hash truncation.**
 
-> **Project Status (Pre-Mainnet)**  
-> Devnet and Testnet are fully implemented, randomized/property-tested, and internally reviewed across multiple security passes (independent third-party audit & community review invited). **Mainnet has NOT launched yet** — launch is pending independent x86_64 (non-SHA-NI) benchmark calibration, community code review, and a publicly announced Fair Launch Genesis date with a verifiable Bitcoin block hash commitment.
+> **Project Status — Mainnet Fair Launch: `2027-01-04 18:00 UTC`**  
+> Public Testnet is live (`v0.1.2-testnet`, `50/50` CI tests passing, internally reviewed across multiple security passes; independent third-party review & community benchmarks invited). **Mainnet Fair Launch is scheduled for Monday, January 4, 2027 at `18:00 UTC`** — the final Mainnet Genesis block (`v1.0.0`) will commit to a freshly mined Bitcoin block hash announced at `17:50 UTC` to mathematically prove 0% secret premining. Built-in Mainnet Tor v3 seed: `7ex2kyqgvvbql6a4mvqyx46u6vybfmtlzbzcji4sonb2eiv3ftvklvid.onion:8444`.
 
 ---
 

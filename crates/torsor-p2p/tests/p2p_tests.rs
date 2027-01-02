@@ -784,4 +784,26 @@ fn peer_book_sync_stall_demotes_tried_and_enforces_exponential_backoff() {
             .all(|(k, _)| k != peer),
         "sync-stalled peer must not be redialed inside exponential backoff window"
     );
+
+    // Verify all built-in Testnet and Mainnet default seeds pass strict Tor v3 validation.
+    for (net, expected_port) in [(Network::Testnet, 18_444u16), (Network::Mainnet, 8_444u16)] {
+        let seeds = torsor_p2p::default_seed_peers(net);
+        assert!(
+            !seeds.is_empty(),
+            "{net:?} must ship with at least one built-in Tor v3 seed"
+        );
+        for &spec in seeds {
+            let parsed = PeerEndpoint::parse_target(spec).unwrap();
+            match parsed.endpoint {
+                PeerEndpoint::Onion { host, port } => {
+                    assert!(
+                        torsor_p2p::is_valid_tor_v3_onion(&host),
+                        "invalid Tor v3 seed host for {net:?}: {host}"
+                    );
+                    assert_eq!(port, expected_port);
+                }
+                other => panic!("expected Tor v3 onion seed for {net:?}, got {other:?}"),
+            }
+        }
+    }
 }

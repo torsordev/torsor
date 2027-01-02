@@ -107,9 +107,9 @@ enum Commands {
     },
     /// Run full Torsor node with TLS 1.3 X25519MLKEM768 P2P, anti-bot HTTP gateway, and optional portal
     Serve {
-        /// P2P TCP listen address (TLS 1.3 X25519MLKEM768)
-        #[arg(long, default_value = "127.0.0.1:18444")]
-        p2p_listen: SocketAddr,
+        /// P2P TCP listen address (defaults: 127.0.0.1:8444 mainnet, 18444 testnet, 28444 devnet)
+        #[arg(long)]
+        p2p_listen: Option<SocketAddr>,
         /// HTTP gateway listen address (/api/v1/* + static portal)
         #[arg(long, default_value = "127.0.0.1:8080")]
         http_listen: SocketAddr,
@@ -285,10 +285,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             mine_threads,
         } => {
             reject_node_url(rpc.as_ref(), "serve")?;
+            let effective_p2p_listen = p2p_listen.unwrap_or_else(|| default_p2p_listen(network));
             cmd_serve(ServeArgs {
                 data_dir: &cli.data_dir,
                 network,
-                p2p_listen,
+                p2p_listen: effective_p2p_listen,
                 http_listen,
                 connect,
                 tor_proxy,
@@ -302,6 +303,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             })
         }
     }
+}
+
+fn default_p2p_listen(network: Network) -> SocketAddr {
+    let port = match network {
+        Network::Mainnet => 8_444,
+        Network::Testnet => 18_444,
+        Network::Devnet => 28_444,
+    };
+    SocketAddr::from(([127, 0, 0, 1], port))
 }
 
 fn reject_node_url(

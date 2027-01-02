@@ -8,6 +8,20 @@ pub const INITIAL_SUBSIDY: u64 = 50 * QBITS_PER_TORS;
 /// Maximum allowed forward timestamp drift relative to local node clock (2 hours).
 pub const MAX_FUTURE_BLOCK_TIME_SECS: u64 = 2 * 60 * 60;
 
+/// Scheduled Mainnet Fair Launch Unix timestamp (`2027-01-04T18:00:00Z`).
+pub const MAINNET_GENESIS_TIMESTAMP: u64 = 1_799_085_600;
+/// Anti-instamine initial Mainnet difficulty (~33.55M double-SHA3-384 hashes/block).
+pub const MAINNET_INITIAL_BITS: u32 = 0x2d_7fffff;
+/// Emergency Mainnet minimum difficulty floor (~1.05M double-SHA3-384 hashes/block).
+pub const MAINNET_MAX_TARGET_BITS: u32 = 0x2e_0fffff;
+/// Mainnet Genesis commitment tag (RC1 placeholder; replaced at 2027-01-04T17:50:00Z with a
+/// freshly mined Bitcoin block hash in `v1.0.0` to cryptographically prove 0% premining).
+pub const MAINNET_GENESIS_TAG: &[u8] = b"Torsor Mainnet RC1 Placeholder - Final Genesis Anchored to Live Bitcoin Block at 2027-01-04T17:50:00Z";
+/// Pre-computed Genesis nonce so `ChainParams::mainnet()` initializes in < 2 microseconds.
+pub const MAINNET_GENESIS_NONCE: u64 = 23_544_423;
+/// Expected SHA3-384 Genesis block hash for the constants above.
+pub const MAINNET_GENESIS_HASH_HEX: &str = "0000003675686d096b9353bf56e6684a7cfff05d646fbcac72cd6780e248b156e20bba22d52fead76433f664f4abf26e";
+
 /// Consensus parameters per Torsor network (ADR-0002).
 #[derive(Debug, Clone)]
 pub struct ChainParams {
@@ -23,11 +37,12 @@ pub struct ChainParams {
 impl ChainParams {
     /// Mainnet consensus parameters (21M TORS, 10-min blocks, 2-day ASERT half-life, 100-block maturity).
     pub fn mainnet() -> Self {
-        let max_target_bits = 0x2f_0fffff; // ~12 leading zero bits minimum floor
-        let genesis_block = build_genesis_block(
-            1_767_000_000,
-            max_target_bits,
-            b"Torsor Mainnet Genesis - Homogeneous NIST Level 3 PQC",
+        let genesis_block = build_fixed_genesis_block(
+            MAINNET_GENESIS_TIMESTAMP,
+            MAINNET_INITIAL_BITS,
+            MAINNET_GENESIS_TAG,
+            MAINNET_GENESIS_NONCE,
+            MAINNET_GENESIS_HASH_HEX,
         );
         Self {
             network: Network::Mainnet,
@@ -35,7 +50,7 @@ impl ChainParams {
             asert_half_life_secs: 172_800,
             halving_interval: 210_000,
             coinbase_maturity: 100,
-            max_target_bits,
+            max_target_bits: MAINNET_MAX_TARGET_BITS,
             genesis_block,
         }
     }
@@ -85,6 +100,41 @@ impl ChainParams {
             return 0;
         }
         INITIAL_SUBSIDY >> halvings
+    }
+}
+
+fn build_fixed_genesis_block(
+    timestamp: u64,
+    bits: u32,
+    tag: &[u8],
+    nonce: u64,
+    expected_hash_hex: &str,
+) -> Block {
+    let burn_script_hash = sha3_384(tag);
+    let coinbase = Transaction::coinbase(0, INITIAL_SUBSIDY, burn_script_hash);
+    let transactions = vec![coinbase];
+    let header = BlockHeader {
+        version: BLOCK_VERSION_V1,
+        prev_block_hash: Hash384::ZERO,
+        merkle_root: Block::compute_merkle_root(&transactions),
+        witness_root: Block::compute_witness_root(&transactions),
+        timestamp,
+        bits,
+        nonce,
+    };
+    let hash = header.block_hash();
+    assert!(
+        hash_meets_target(&hash, bits).unwrap_or(false),
+        "pre-computed genesis nonce does not meet target bits"
+    );
+    assert_eq!(
+        hash.to_hex(),
+        expected_hash_hex,
+        "pre-computed genesis hash constant mismatch"
+    );
+    Block {
+        header,
+        transactions,
     }
 }
 

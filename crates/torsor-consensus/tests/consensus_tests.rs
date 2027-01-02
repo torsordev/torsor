@@ -30,6 +30,77 @@ fn bitcoin_emission_schedule_caps_strictly_below_21m_tors() {
 }
 
 #[test]
+fn mainnet_genesis_uses_precomputed_anti_instamine_constants() {
+    use torsor_consensus::{
+        MAINNET_GENESIS_HASH_HEX, MAINNET_GENESIS_NONCE, MAINNET_GENESIS_TIMESTAMP,
+        MAINNET_INITIAL_BITS, MAINNET_MAX_TARGET_BITS,
+    };
+
+    let params = ChainParams::mainnet();
+    let hdr = params.genesis_block.header;
+    assert_eq!(hdr.timestamp, MAINNET_GENESIS_TIMESTAMP);
+    assert_eq!(hdr.bits, MAINNET_INITIAL_BITS);
+    assert_eq!(hdr.nonce, MAINNET_GENESIS_NONCE);
+    assert_eq!(params.max_target_bits, MAINNET_MAX_TARGET_BITS);
+    assert_eq!(hdr.block_hash().to_hex(), MAINNET_GENESIS_HASH_HEX);
+    assert!(hash_meets_target(&hdr.block_hash(), hdr.bits).unwrap());
+    assert!(
+        compact_to_target(MAINNET_INITIAL_BITS).unwrap()
+            < compact_to_target(MAINNET_MAX_TARGET_BITS).unwrap(),
+        "initial Mainnet launch difficulty must be strictly tighter than emergency floor"
+    );
+
+    // Exercise Mainnet ASERT across fast burst, +1 half-life slow, and +6 half-life floor clamp.
+    let anchor_parent_time = hdr.timestamp - params.target_spacing_secs;
+    let anchor_target = compact_to_target(MAINNET_INITIAL_BITS).unwrap();
+    let fast_bits = calculate_asert_bits(AsertParams {
+        anchor_bits: MAINNET_INITIAL_BITS,
+        anchor_height: 0,
+        anchor_parent_time,
+        eval_height: 100,
+        eval_time: hdr.timestamp + 100,
+        target_spacing_secs: params.target_spacing_secs as i64,
+        half_life_secs: params.asert_half_life_secs,
+        max_target_bits: MAINNET_MAX_TARGET_BITS,
+    })
+    .unwrap();
+    assert!(compact_to_target(fast_bits).unwrap() < anchor_target);
+
+    let slow_1hl = calculate_asert_bits(AsertParams {
+        anchor_bits: MAINNET_INITIAL_BITS,
+        anchor_height: 0,
+        anchor_parent_time,
+        eval_height: 1,
+        eval_time: hdr.timestamp
+            + params.target_spacing_secs
+            + (params.asert_half_life_secs as u64),
+        target_spacing_secs: params.target_spacing_secs as i64,
+        half_life_secs: params.asert_half_life_secs,
+        max_target_bits: MAINNET_MAX_TARGET_BITS,
+    })
+    .unwrap();
+    assert!(compact_to_target(slow_1hl).unwrap() > anchor_target);
+    assert!(
+        compact_to_target(slow_1hl).unwrap() < compact_to_target(MAINNET_MAX_TARGET_BITS).unwrap()
+    );
+
+    let clamped_floor = calculate_asert_bits(AsertParams {
+        anchor_bits: MAINNET_INITIAL_BITS,
+        anchor_height: 0,
+        anchor_parent_time,
+        eval_height: 1,
+        eval_time: hdr.timestamp
+            + params.target_spacing_secs
+            + 6 * (params.asert_half_life_secs as u64),
+        target_spacing_secs: params.target_spacing_secs as i64,
+        half_life_secs: params.asert_half_life_secs,
+        max_target_bits: MAINNET_MAX_TARGET_BITS,
+    })
+    .unwrap();
+    assert_eq!(clamped_floor, MAINNET_MAX_TARGET_BITS);
+}
+
+#[test]
 fn asert_448bit_does_not_saturate_on_mainnet_testnet_or_devnet_genesis_bits() {
     // Regression test for CRITICAL #1: steady on-time blocks MUST preserve exact genesis bits
     // on ALL three networks (previously 383/380/372-bit targets saturated U384::MAX!).

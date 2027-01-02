@@ -373,7 +373,7 @@ pub struct AsertParams {
 /// Per-block integer-only **ASERT** difficulty adjustment (`aserti3-2d` generalized to 384 bits).
 ///
 /// Uses lossless 448-bit intermediate multiplication (`U448`) so targets up to 383 bits
-/// (e.g., devnet `0x30_7fffff`, testnet `0x30_0fffff`, mainnet `0x2f_0fffff`) never saturate
+/// (e.g., devnet `0x30_7fffff`, testnet `0x30_0fffff`, mainnet `0x2e_0fffff`) never saturate
 /// before fixed-point normalization. Zero floating-point operations.
 pub fn calculate_asert_bits(p: AsertParams) -> Result<u32> {
     if p.half_life_secs <= 0 {

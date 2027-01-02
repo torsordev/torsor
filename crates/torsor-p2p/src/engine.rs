@@ -124,6 +124,43 @@ impl SharedChainEngine {
         Ok(locator)
     }
 
+    /// Build a block locator anchored at `start_hash` (supporting deep side-branch syncs beyond
+    /// `MAX_HEADERS_PER_MSG` = 2,000 blocks): prepends up to 10 O(1) immediate `prev_block_hash`
+    /// ancestors of `start_hash` before the standard active-chain exponential locator.
+    pub fn build_locator_from(&self, start_hash: Hash384) -> Result<Vec<Hash384>> {
+        let mut locator = Vec::with_capacity(32);
+        let mut seen = HashSet::new();
+        let mut cur = start_hash;
+        for _ in 0..10 {
+            let Some(rec) = self.chain.store().get_header(&cur)? else {
+                break;
+            };
+            if seen.insert(cur) {
+                locator.push(cur);
+            }
+            if rec.height == 0 {
+                break;
+            }
+            cur = rec.header.prev_block_hash;
+        }
+        for h in self.build_locator()? {
+            if locator.len() >= 31 {
+                break;
+            }
+            if seen.insert(h) {
+                locator.push(h);
+            }
+        }
+        let genesis = self.genesis_hash();
+        if locator.last() != Some(&genesis) {
+            if seen.contains(&genesis) {
+                locator.retain(|h| *h != genesis);
+            }
+            locator.push(genesis);
+        }
+        Ok(locator)
+    }
+
     /// Collect up to `MAX_HEADERS_PER_MSG` active-chain headers following the first known locator hash.
     pub fn headers_after_locator(
         &self,
@@ -585,5 +622,62 @@ mod tests {
         reg.unregister(id1);
         assert!(!reg.is_syncing(now));
         reg.unregister(id_in);
+    }
+
+    #[test]
+    fn build_locator_from_side_branch_advances_headers_past_fork_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain_local = ChainState::open(
+            dir.path().join("local.redb"),
+            torsor_consensus::ChainParams::devnet(),
+        )
+        .unwrap();
+        let chain_peer = ChainState::open(
+            dir.path().join("peer.redb"),
+            torsor_consensus::ChainParams::devnet(),
+        )
+        .unwrap();
+        let mut local = SharedChainEngine::new(chain_local);
+        let mut peer = SharedChainEngine::new(chain_peer);
+
+        let base_ts = local.chain.params().genesis_block.header.timestamp + 60;
+        // Local has active tip at height 6 on branch A.
+        let mut ts_a = base_ts;
+        for _ in 1..=6 {
+            let b = local
+                .chain
+                .mine_next_block(sha3_384(b"branch-a"), vec![], ts_a)
+                .unwrap();
+            local.admit_block(&b, ts_a).unwrap();
+            ts_a += 60;
+        }
+
+        // Peer mines 8 blocks on competing branch B; local receives first 4 blocks of B as side branch.
+        let mut ts_b = base_ts + 1;
+        let mut peer_blocks = Vec::new();
+        for _ in 1..=8 {
+            let b = peer
+                .chain
+                .mine_next_block(sha3_384(b"branch-b"), vec![], ts_b)
+                .unwrap();
+            peer.admit_block(&b, ts_b).unwrap();
+            peer_blocks.push((b, ts_b));
+            ts_b += 60;
+        }
+        for (b, ts) in peer_blocks.iter().take(4) {
+            let status = local.admit_block(b, *ts).unwrap();
+            assert!(matches!(status, BlockAcceptStatus::StoredSideBranch { .. }));
+        }
+
+        let side_tip = peer_blocks[3].0.block_hash();
+        let locator = local.build_locator_from(side_tip).unwrap();
+        assert_eq!(locator[0], side_tip);
+        assert_eq!(locator.last(), Some(&local.genesis_hash()));
+
+        // Peer MUST advance from height 5..=8 rather than replaying 1..=4!
+        let next_headers = peer.headers_after_locator(&locator, Hash384::ZERO).unwrap();
+        assert_eq!(next_headers.len(), 4);
+        assert_eq!(next_headers[0].block_hash(), peer_blocks[4].0.block_hash());
+        assert_eq!(next_headers[3].block_hash(), peer_blocks[7].0.block_hash());
     }
 }
