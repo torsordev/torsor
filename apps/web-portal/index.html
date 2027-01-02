@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="light dark" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none';"
+      content="default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self';"
     />
     <title>Torsor — Post-Quantum Explorer &amp; Anti-Bot Faucet</title>
     <link rel="stylesheet" href="./styles.css" />
@@ -22,6 +22,7 @@
       </div>
       <div class="header-actions">
         <span id="network-pill" class="pill">Loading…</span>
+        <span id="sync-pill" class="pill pill-sync" hidden aria-live="polite">Syncing (IBD)…</span>
         <button id="refresh-btn" type="button" class="btn-secondary">Refresh</button>
       </div>
     </header>

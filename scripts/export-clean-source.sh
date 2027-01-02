@@ -10,7 +10,11 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 OUT_DIR="$REPO_ROOT/dist"
 OUT_FILE="$OUT_DIR/torsor-source-clean.tar.gz"
 
-"$REPO_ROOT/scripts/check-hygiene.sh"
+if [ "${1:-}" = "--ci" ]; then
+  "$REPO_ROOT/scripts/check-hygiene.sh" --ci
+else
+  "$REPO_ROOT/scripts/check-hygiene.sh"
+fi
 
 mkdir -p "$OUT_DIR"
 TMP_OUT="$(mktemp "$OUT_DIR/.torsor-export.XXXXXX.tar.gz")"
@@ -68,6 +72,7 @@ EXCLUDES=(
 
 if tar --version 2>&1 | grep -qi 'GNU tar'; then
   tar \
+    --sort=name \
     --no-xattrs \
     --owner=0 --group=0 --numeric-owner \
     --mtime='@1704067200' \
@@ -93,7 +98,7 @@ else
 fi
 
 # Verify archive entries WITHOUT -q (prevents SIGPIPE false-negatives under pipefail)
-BAD_ENTRIES="$(tar -tzf "$TMP_OUT" | grep -E '(\.DS_Store|/\._|\.AppleDouble|Thumbs\.db|/\.git/|wallet\.json|\.wallet|\.seed|\.redb|\.db$|\.pem$|\.key$|/\.env|/target/|/node_modules/)' || true)"
+BAD_ENTRIES="$(tar -tzf "$TMP_OUT" | grep -E '(\.DS_Store|/\._|\.AppleDouble|Thumbs\.db|/\.git/|wallet\.json|\.wallet|\.seed|\.mnemonic|\.redb|\.db($|-wal$|-shm$)|\.sqlite|\.pem$|\.key$|/\.env|/target/|/node_modules/)' || true)"
 if [ -n "$BAD_ENTRIES" ]; then
   echo "[FAIL] Unexpected sensitive/metadata entries found in archive:"
   echo "$BAD_ENTRIES"

@@ -91,6 +91,8 @@ pub struct StatusResponse {
     pub mempool_txs: usize,
     pub mempool_bytes: usize,
     pub peer_count: usize,
+    #[serde(default)]
+    pub syncing: bool,
     pub current_challenge_bits: u8,
     pub faucet_enabled: bool,
     pub max_supply_tors: u64,
@@ -458,6 +460,7 @@ async fn handle_status(
         .map_err(|_| GatewayError::Internal("status task panicked".into()))??;
 
     let peer_count = state.p2p.as_ref().map(|p| p.peer_count()).unwrap_or(0);
+    let syncing = state.p2p.as_ref().map(|p| p.is_syncing()).unwrap_or(false);
 
     Ok(Json(StatusResponse {
         network,
@@ -467,6 +470,7 @@ async fn handle_status(
         mempool_txs,
         mempool_bytes,
         peer_count,
+        syncing,
         current_challenge_bits,
         faucet_enabled: state.faucet_enabled,
         max_supply_tors: 21_000_000,

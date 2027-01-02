@@ -585,6 +585,10 @@ async fn multi_batch_ibd_100_blocks_and_deep_reorg_over_32_blocks() {
         eng_sync.lock().unwrap().chain.tip_info().unwrap().0,
         seed_tip
     );
+    assert!(
+        !node_sync.is_syncing(),
+        "synced node must clear is_syncing() once final IBD block is admitted"
+    );
 
     // 3. Competing fork node mines 40 blocks on a lighter fork, then connects to 100-block seed:
     //    depth 40 > MAX_GETBLOCKS_COUNT (32) proves queued side-branch draining never stalls!
@@ -621,8 +625,161 @@ async fn multi_batch_ibd_100_blocks_and_deep_reorg_over_32_blocks() {
         eng_fork.lock().unwrap().chain.tip_info().unwrap().0,
         seed_tip
     );
+    assert!(
+        !node_fork.is_syncing(),
+        "reorged node must clear is_syncing() after converging onto heavier chain"
+    );
 
     node_seed.shutdown();
     node_sync.shutdown();
     node_fork.shutdown();
+}
+
+#[tokio::test]
+async fn inbound_fake_high_version_cannot_stall_mining_via_syncing() {
+    use torsor_p2p::wire::{
+        MAX_HANDSHAKE_FRAME_BYTES, P2P_PROTOCOL_VERSION, WireMessage, read_frame, write_frame,
+    };
+
+    let dir = tempdir().unwrap();
+    let chain = ChainState::open(dir.path().join("victim.redb"), ChainParams::devnet()).unwrap();
+    let genesis_hash = chain.params().genesis_block.block_hash();
+    let eng = Arc::new(Mutex::new(SharedChainEngine::new(chain)));
+
+    // Pre-mine 5 PoW-valid headers anchored on genesis to test unsolicited inbound Headers DoS.
+    let attack_chain =
+        ChainState::open(dir.path().join("attacker.redb"), ChainParams::devnet()).unwrap();
+    let mut ts = attack_chain.params().genesis_block.header.timestamp + 60;
+    let mut attack_headers = Vec::new();
+    for _ in 1..=5 {
+        let b = attack_chain
+            .mine_next_block(sha3_384(b"evil-inbound-header"), vec![], ts)
+            .unwrap();
+        attack_chain.submit_block(&b, ts).unwrap();
+        attack_headers.push(b.header);
+        ts += 60;
+    }
+
+    let victim = P2pNode::start(
+        Arc::clone(&eng),
+        P2pConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            tor_socks5_proxy: None,
+            allow_future_timestamps_for_tests: true,
+            allow_local_gossip_for_tests: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!victim.is_syncing());
+
+    // Malicious inbound peer dials victim over valid TLS 1.3 X25519MLKEM768 and lies about tip_height.
+    let attacker_id = PqcTlsIdentity::generate().unwrap();
+    let tcp = TcpStream::connect(victim.local_addr).await.unwrap();
+    let mut tls = attacker_id
+        .connector()
+        .connect(PqcTlsIdentity::peer_server_name(), tcp)
+        .await
+        .unwrap();
+
+    let fake_ver = WireMessage::Version {
+        protocol_version: P2P_PROTOCOL_VERSION,
+        network: Network::Devnet,
+        genesis_hash,
+        tip_height: u64::MAX,
+        session_nonce: 0xdead_beef_cafe_babe,
+        user_agent: "evil-peer/0.1".into(),
+    };
+    write_frame(&mut tls, Network::Devnet, &fake_ver)
+        .await
+        .unwrap();
+    let _peer_ver = read_frame(
+        &mut tls,
+        Network::Devnet,
+        MAX_HANDSHAKE_FRAME_BYTES,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let _peer_verack = read_frame(
+        &mut tls,
+        Network::Devnet,
+        MAX_HANDSHAKE_FRAME_BYTES,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    write_frame(&mut tls, Network::Devnet, &WireMessage::VerAck)
+        .await
+        .unwrap();
+
+    for _ in 0..40 {
+        if victim.peer_count() == 1 {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(victim.peer_count(), 1);
+    assert!(
+        !victim.is_syncing(),
+        "unauthenticated inbound peer claiming tip_height=u64::MAX must NOT pause mining via is_syncing()"
+    );
+
+    // Even when the inbound peer sends 5 unsolicited PoW-valid heavier headers and withholds
+    // the block bodies, victim MUST NOT pause local CPU mining via is_syncing().
+    write_frame(
+        &mut tls,
+        Network::Devnet,
+        &WireMessage::Headers(attack_headers),
+    )
+    .await
+    .unwrap();
+    sleep(Duration::from_millis(150)).await;
+    assert!(
+        !victim.is_syncing(),
+        "unsolicited PoW-valid inbound Headers withholding block bodies must NOT halt local mining"
+    );
+
+    drop(tls);
+    victim.shutdown();
+}
+
+#[test]
+fn peer_book_sync_stall_demotes_tried_and_enforces_exponential_backoff() {
+    use std::time::Instant;
+    use torsor_p2p::PeerBook;
+
+    let mut book = PeerBook::default();
+    let onion = "e2pw5n65ukxqtb7r3atjidqywypzmitj6vx47irer7iyex4zzxjiv7qd.onion:18444";
+    assert!(!book.has_dialable_seed(false));
+    book.add_seed(onion).unwrap();
+    assert!(
+        !book.has_dialable_seed(false),
+        ".onion seed is not dialable without Tor proxy"
+    );
+    assert!(
+        book.has_dialable_seed(true),
+        ".onion seed must be reported dialable when Tor proxy is active"
+    );
+
+    let peer = "127.0.0.1:18445";
+    assert_eq!(book.ingest_addrs(&[peer.to_string()], true, 16), 1);
+    assert!(book.try_begin_dial(peer));
+    book.mark_dial_succeeded(peer, true);
+    assert_eq!(book.tried_count(), 1);
+
+    let now = Instant::now();
+    book.mark_sync_stalled(peer, now);
+    assert_eq!(
+        book.tried_count(),
+        0,
+        "non-seed peer stalling IBD must be demoted out of tried bucket"
+    );
+    // Must remain backed off past the old 2s reconnect interval (>= 32s cooldown).
+    assert!(
+        book.next_dial_candidates(now + Duration::from_secs(15), false)
+            .iter()
+            .all(|(k, _)| k != peer),
+        "sync-stalled peer must not be redialed inside exponential backoff window"
+    );
 }

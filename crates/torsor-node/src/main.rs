@@ -517,6 +517,7 @@ fn cmd_status(
             st.mempool_txs, st.mempool_bytes
         );
         println!("peers:        {}", st.peer_count);
+        println!("syncing:      {}", st.syncing);
         return Ok(());
     }
     let node = LocalNode::open(data_dir, network)?;

@@ -111,7 +111,31 @@ fn miner_coordinator_loop(
     config: MinerConfig,
     stop: Arc<AtomicBool>,
 ) {
+    let mut paused_for_sync = false;
     while !stop.load(Ordering::Acquire) {
+        if p2p.is_syncing() {
+            if !paused_for_sync {
+                paused_for_sync = true;
+                if config.log_blocks {
+                    let _ = writeln!(
+                        std::io::stdout(),
+                        "[torsor-miner] pausing CPU mining while syncing with peers (IBD)..."
+                    );
+                }
+            }
+            thread::sleep(WATCHER_POLL_INTERVAL);
+            continue;
+        }
+        if paused_for_sync {
+            paused_for_sync = false;
+            if config.log_blocks {
+                let _ = writeln!(
+                    std::io::stdout(),
+                    "[torsor-miner] sync complete; resuming CPU mining."
+                );
+            }
+        }
+
         let template = match snapshot_block_template(
             &engine,
             &tip_generation,
@@ -153,6 +177,7 @@ fn miner_coordinator_loop(
             base_nonce,
             config.threads,
             &tip_generation,
+            &p2p,
             &stop,
         ) else {
             continue;
@@ -243,6 +268,7 @@ fn snapshot_block_template(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_template_parallel(
     template: &Block,
     target: U384,
@@ -250,6 +276,7 @@ fn search_template_parallel(
     base_nonce: u64,
     threads: usize,
     tip_generation: &AtomicU64,
+    p2p: &P2pNode,
     stop: &AtomicBool,
 ) -> Option<u64> {
     let template_stop = AtomicBool::new(false);
@@ -312,6 +339,7 @@ fn search_template_parallel(
             }
             if started_at.elapsed() >= TEMPLATE_REFRESH_INTERVAL
                 || tip_generation.load(Ordering::Acquire) != template_tip_gen
+                || p2p.is_syncing()
             {
                 template_stop.store(true, Ordering::Release);
                 break;

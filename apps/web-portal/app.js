@@ -3,8 +3,15 @@
 const QBITS_PER_TORS = 100_000_000n;
 const API_TIMEOUT_MS = 15_000;
 const CHALLENGE_TIMEOUT_MS = 100_000;
+const AUTO_REFRESH_INTERVAL_MS = 5_000;
+const MAX_BACKOFF_INTERVAL_MS = 60_000;
+const VISIBILITY_REFRESH_COOLDOWN_MS = 2_000;
 let faucetEnabled = false;
 let solving = false;
+let refreshInFlight = false;
+let autoRefreshTimer = null;
+let consecutivePollErrors = 0;
+let lastRefreshAt = 0;
 
 function formatTors(qbits) {
   try {
@@ -58,7 +65,9 @@ async function apiJson(path, options = {}) {
     });
     const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
     if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+      const err = new Error(data.error || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
     }
     return data;
   } catch (err) {
@@ -102,24 +111,86 @@ function solveArgon2Challenge(challenge, onProgress) {
   });
 }
 
-async function refreshDashboard() {
-  const [status, blocks] = await Promise.all([
-    apiJson("/api/v1/status"),
-    apiJson("/api/v1/blocks/recent"),
-  ]);
+function updateSyncPill(syncing) {
+  const syncPill = document.getElementById("sync-pill");
+  if (!syncPill) return;
+  const active = Boolean(syncing);
+  syncPill.hidden = !active;
+  if (active) {
+    syncPill.textContent = "Syncing (IBD)…";
+  }
+}
 
-  document.getElementById("network-pill").textContent = String(status.network ?? "—");
-  document.getElementById("metric-height").textContent = String(status.tip_height ?? "—");
-  document.getElementById("metric-bits").textContent = String(status.difficulty_bits ?? "—");
-  document.getElementById("metric-mempool").textContent =
-    `${status.mempool_txs ?? 0} tx (${status.mempool_bytes ?? 0} B)`;
-  document.getElementById("metric-peers").textContent = String(status.peer_count ?? 0);
-  document.getElementById("metric-pow").textContent = `${status.current_challenge_bits ?? 0} bits`;
-  document.getElementById("tip-hash-preview").textContent = `Tip: ${shortHash(status.tip_hash)}`;
+async function refreshDashboard({ background = false } = {}) {
+  if (refreshInFlight) return;
+  refreshInFlight = true;
+  const fetchOpts = background ? { priority: "low" } : {};
+  try {
+    const [status, blocks] = await Promise.all([
+      apiJson("/api/v1/status", fetchOpts),
+      apiJson("/api/v1/blocks/recent", fetchOpts),
+    ]);
 
-  faucetEnabled = Boolean(status.faucet_enabled);
-  syncActionButtons();
-  renderBlocksTable(Array.isArray(blocks) ? blocks : []);
+    document.getElementById("network-pill").textContent = String(status.network ?? "—");
+    updateSyncPill(status.syncing);
+    document.getElementById("metric-height").textContent = String(status.tip_height ?? "—");
+    document.getElementById("metric-bits").textContent = String(status.difficulty_bits ?? "—");
+    document.getElementById("metric-mempool").textContent =
+      `${status.mempool_txs ?? 0} tx (${status.mempool_bytes ?? 0} B)`;
+    document.getElementById("metric-peers").textContent = String(status.peer_count ?? 0);
+    document.getElementById("metric-pow").textContent = `${status.current_challenge_bits ?? 0} bits`;
+    document.getElementById("tip-hash-preview").textContent = `Tip: ${shortHash(status.tip_hash)}`;
+
+    faucetEnabled = Boolean(status.faucet_enabled);
+    syncActionButtons();
+    renderBlocksTable(Array.isArray(blocks) ? blocks : []);
+    consecutivePollErrors = 0;
+    lastRefreshAt = Date.now();
+  } finally {
+    refreshInFlight = false;
+  }
+}
+
+function clearAutoRefreshTimer() {
+  if (autoRefreshTimer !== null) {
+    window.clearTimeout(autoRefreshTimer);
+    autoRefreshTimer = null;
+  }
+}
+
+function nextAutoRefreshDelayMs() {
+  if (consecutivePollErrors <= 0) return AUTO_REFRESH_INTERVAL_MS;
+  const shift = Math.min(consecutivePollErrors, 4);
+  return Math.min(AUTO_REFRESH_INTERVAL_MS * (1 << shift), MAX_BACKOFF_INTERVAL_MS);
+}
+
+function scheduleAutoRefresh() {
+  clearAutoRefreshTimer();
+  if (document.visibilityState !== "visible") return;
+  autoRefreshTimer = window.setTimeout(runBackgroundRefresh, nextAutoRefreshDelayMs());
+}
+
+function showPollFailureStatus(err) {
+  const pill = document.getElementById("network-pill");
+  if (pill) {
+    pill.textContent = err && err.status === 429 ? "Rate limited" : "Offline";
+  }
+  updateSyncPill(false);
+}
+
+async function runBackgroundRefresh() {
+  autoRefreshTimer = null;
+  if (document.visibilityState !== "visible") return;
+  try {
+    if (!solving && !refreshInFlight) {
+      await refreshDashboard({ background: true });
+    }
+  } catch (err) {
+    consecutivePollErrors = Math.min(consecutivePollErrors + 1, 6);
+    showPollFailureStatus(err);
+  } finally {
+    scheduleAutoRefresh();
+  }
 }
 
 function renderBlocksTable(blocks) {
@@ -170,9 +241,11 @@ function renderBlocksTable(blocks) {
 }
 
 document.getElementById("refresh-btn").addEventListener("click", () => {
-  refreshDashboard().catch((e) => {
-    document.getElementById("faucet-status").textContent = `Network error: ${e.message}`;
-  });
+  refreshDashboard()
+    .catch((e) => {
+      document.getElementById("faucet-status").textContent = `Network error: ${e.message}`;
+    })
+    .finally(scheduleAutoRefresh);
 });
 
 document.getElementById("faucet-form").addEventListener("submit", async (e) => {
@@ -297,7 +370,28 @@ document.getElementById("tx-form").addEventListener("submit", async (e) => {
   }
 });
 
-refreshDashboard().catch((e) => {
-  document.getElementById("network-pill").textContent = "Offline";
-  document.getElementById("faucet-status").textContent = `Node unreachable: ${e.message}`;
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    const cooledDown = Date.now() - lastRefreshAt >= VISIBILITY_REFRESH_COOLDOWN_MS;
+    if (cooledDown && !solving && !refreshInFlight) {
+      refreshDashboard()
+        .catch((err) => {
+          consecutivePollErrors = Math.min(consecutivePollErrors + 1, 6);
+          showPollFailureStatus(err);
+        })
+        .finally(scheduleAutoRefresh);
+    } else {
+      scheduleAutoRefresh();
+    }
+  } else {
+    clearAutoRefreshTimer();
+  }
 });
+
+refreshDashboard()
+  .catch((e) => {
+    document.getElementById("network-pill").textContent = "Offline";
+    updateSyncPill(false);
+    document.getElementById("faucet-status").textContent = `Node unreachable: ${e.message}`;
+  })
+  .finally(scheduleAutoRefresh);

@@ -9,7 +9,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 use torsor_consensus::{
-    BlockAcceptStatus, ConsensusError, U384, compact_to_target, hash_meets_target,
+    BlockAcceptStatus, ConsensusError, U384, block_work, compact_to_target, hash_meets_target,
 };
 use torsor_core::Block;
 use torsor_crypto::{Hash384, Network};
@@ -20,7 +20,9 @@ use crate::discovery::{
     PeerBook, default_seed_peers,
 };
 pub use crate::engine::SharedChainEngine;
-use crate::engine::{InboundIpLimiter, PeerCompactCache, PeerRegistry, PendingBlockQueue};
+use crate::engine::{
+    InboundIpLimiter, PeerCompactCache, PeerRegistry, PeerSyncState, PendingBlockQueue,
+};
 use crate::error::{P2pError, Result};
 use crate::tls::{PqcTlsIdentity, verify_negotiated_pqc};
 use crate::tor::{PeerEndpoint, connect_via_socks5};
@@ -39,8 +41,13 @@ const KEEPALIVE_PING_BASE_SECS: u64 = 45;
 const KEEPALIVE_PING_JITTER_SECS: u64 = 15;
 const IBD_REFILL_THRESHOLD: usize = MAX_GETBLOCKS_COUNT / 2;
 const MAX_IN_FLIGHT_BLOCKS: usize = MAX_GETBLOCKS_COUNT + IBD_REFILL_THRESHOLD;
+const INITIAL_SYNC_GRACE: Duration = Duration::from_secs(15);
+const HEADER_WAVE_SYNC_GRACE: Duration = Duration::from_secs(15);
+const BOOTSTRAP_DIAL_GRACE: Duration = Duration::from_secs(25);
 const ORPHAN_GETHEADERS_COOLDOWN: Duration = Duration::from_secs(5);
 const GETHEADERS_BURST_TOKENS: u32 = 8;
+const HEADERS_BURST_TOKENS: u32 = 16;
+const MAX_VERIFIED_HEADER_WORKS: usize = MAX_HEADERS_PER_MSG + MAX_IN_FLIGHT_BLOCKS;
 const MAX_COMPACT_REORG_WINDOW: u64 = 64;
 const MAX_GETBLOCKTXN_INDICES: usize = 4_096;
 const USER_AGENT: &str = "torsor/0.1.0";
@@ -189,6 +196,16 @@ impl P2pNode {
         self.peers.lock().map(|p| p.count()).unwrap_or(0)
     }
 
+    /// Returns `true` while the node is performing Initial Block Download (IBD) or catching up
+    /// to a cryptographically heavier PoW peer chain (or during the bounded startup dial grace
+    /// window on Testnet/Mainnet when configured seeds are being dialed).
+    pub fn is_syncing(&self) -> bool {
+        self.peers
+            .lock()
+            .map(|p| p.is_syncing(Instant::now()))
+            .unwrap_or(false)
+    }
+
     pub fn known_peer_count(&self) -> usize {
         self.peer_book.lock().map(|b| b.known_count()).unwrap_or(0)
     }
@@ -225,7 +242,7 @@ impl P2pNode {
             .lock()
             .map_err(|_| P2pError::Protocol("engine lock poisoned".into()))?
             .network();
-        {
+        let has_dialable_seed = {
             let mut book = self
                 .peer_book
                 .lock()
@@ -236,7 +253,8 @@ impl P2pNode {
             for seed in seeds {
                 book.add_seed(&seed)?;
             }
-        }
+            book.has_dialable_seed(self.tor_proxy.is_some())
+        };
 
         if self
             .peer_manager_started
@@ -244,6 +262,13 @@ impl P2pNode {
             .is_err()
         {
             return Ok(());
+        }
+
+        if network != Network::Devnet
+            && has_dialable_seed
+            && let Ok(mut reg) = self.peers.lock()
+        {
+            reg.set_bootstrap_grace(Instant::now() + BOOTSTRAP_DIAL_GRACE);
         }
 
         let mut sd_rx = {
@@ -466,9 +491,15 @@ struct PeerSessionState {
     pending_ping: Arc<Mutex<Option<(u64, Instant)>>>,
     max_target: U384,
     more_headers_expected: bool,
+    sync_heavier_than_tip: bool,
+    awaiting_initial_headers: bool,
+    verified_header_works: HashMap<Hash384, U384>,
+    awaiting_headers_until: Option<Instant>,
     last_orphan_getheaders: Option<Instant>,
     getheaders_tokens: u32,
     getheaders_refill_at: Instant,
+    headers_tokens: u32,
+    headers_refill_at: Instant,
     is_outbound: bool,
     getaddr_served: u8,
     addr_msgs_received: u8,
@@ -480,6 +511,17 @@ impl PeerSessionState {
         self.in_flight_blocks
             .values()
             .any(|&requested_at| now.saturating_duration_since(requested_at) >= IO_TIMEOUT)
+    }
+
+    fn sync_state(&self) -> PeerSyncState {
+        let downloading = self.sync_heavier_than_tip
+            && (!self.pending_blocks.is_empty()
+                || !self.in_flight_blocks.is_empty()
+                || self.more_headers_expected);
+        PeerSyncState {
+            downloading,
+            awaiting_headers_until: self.awaiting_headers_until,
+        }
     }
 
     fn take_getheaders_token(&mut self, now: Instant) -> bool {
@@ -497,6 +539,27 @@ impl PeerSessionState {
             return false;
         }
         self.getheaders_tokens -= 1;
+        true
+    }
+
+    fn take_headers_token(&mut self, now: Instant) -> bool {
+        let elapsed_secs = now
+            .saturating_duration_since(self.headers_refill_at)
+            .as_secs();
+        if elapsed_secs > 0 {
+            let refill = elapsed_secs
+                .saturating_mul(2)
+                .min(u64::from(HEADERS_BURST_TOKENS)) as u32;
+            self.headers_tokens = self
+                .headers_tokens
+                .saturating_add(refill)
+                .min(HEADERS_BURST_TOKENS);
+            self.headers_refill_at = now;
+        }
+        if self.headers_tokens == 0 {
+            return false;
+        }
+        self.headers_tokens -= 1;
         true
     }
 }
@@ -612,11 +675,22 @@ where
     let (bulk_tx, mut bulk_rx) = mpsc::channel::<BulkSendTask>(BULK_SEND_QUEUE_CAP);
     let (writer_dead_tx, mut writer_dead_rx) = oneshot::channel::<()>();
     let pending_ping: Arc<Mutex<Option<(u64, Instant)>>> = Arc::new(Mutex::new(None));
+    // Only outbound peers reporting a strictly higher tip receive a bounded initial GetHeaders
+    // grace window (prevents unauthenticated inbound peers from stalling mining via fake Version).
+    let initial_awaiting_headers = if is_outbound && remote_tip_height > tip_height {
+        Some(Instant::now() + INITIAL_SYNC_GRACE)
+    } else {
+        None
+    };
+    let initial_sync = PeerSyncState {
+        downloading: false,
+        awaiting_headers_until: initial_awaiting_headers,
+    };
     let session_id = ctx
         .peers
         .lock()
         .map_err(|_| P2pError::Protocol("peer registry poisoned".into()))?
-        .register(out_tx.clone());
+        .register(out_tx.clone(), is_outbound, initial_sync);
 
     let writer_engine = Arc::clone(&ctx.engine);
     let writer_ping = Arc::clone(&pending_ping);
@@ -743,9 +817,15 @@ where
         pending_ping,
         max_target,
         more_headers_expected: false,
+        sync_heavier_than_tip: false,
+        awaiting_initial_headers: initial_awaiting_headers.is_some(),
+        verified_header_works: HashMap::new(),
+        awaiting_headers_until: initial_awaiting_headers,
         last_orphan_getheaders: None,
         getheaders_tokens: GETHEADERS_BURST_TOKENS,
         getheaders_refill_at: Instant::now(),
+        headers_tokens: HEADERS_BURST_TOKENS,
+        headers_refill_at: Instant::now(),
         is_outbound,
         getaddr_served: 0,
         addr_msgs_received: 0,
@@ -754,23 +834,66 @@ where
 
     if init_ok {
         loop {
-            let read_timeout = if session.in_flight_blocks.is_empty() {
+            let now = Instant::now();
+            if session.awaiting_initial_headers
+                && session.awaiting_headers_until.is_some_and(|d| now >= d)
+            {
+                if let Some(guard) = outbound_guard.as_mut() {
+                    guard.mark_sync_stalled();
+                }
+                log_p2p_debug(
+                    session_id,
+                    is_outbound,
+                    "initial_headers_timeout",
+                    &P2pError::Protocol("outbound peer never answered initial GetHeaders".into()),
+                );
+                break;
+            }
+            let base_timeout = if session.in_flight_blocks.is_empty() {
                 IDLE_HEADER_TIMEOUT
             } else {
                 IO_TIMEOUT
             };
+            let read_timeout = if session.awaiting_initial_headers
+                && let Some(deadline) = session.awaiting_headers_until
+            {
+                base_timeout.min(
+                    deadline
+                        .saturating_duration_since(now)
+                        .max(Duration::from_millis(50)),
+                )
+            } else {
+                base_timeout
+            };
             tokio::select! {
                 _ = shutdown_rx.recv() => break,
-                _ = &mut writer_dead_rx => break,
+                _ = &mut writer_dead_rx => {
+                    if (session.awaiting_initial_headers || !session.in_flight_blocks.is_empty())
+                        && let Some(guard) = outbound_guard.as_mut()
+                    {
+                        guard.mark_sync_stalled();
+                    }
+                    break;
+                }
                 frame = read_frame(&mut reader, network, MAX_P2P_FRAME_BYTES, read_timeout) => {
                     let msg = match frame {
                         Ok(m) => m,
                         Err(err) => {
+                            if (session.awaiting_initial_headers || !session.in_flight_blocks.is_empty())
+                                && let Some(guard) = outbound_guard.as_mut()
+                            {
+                                guard.mark_sync_stalled();
+                            }
                             log_p2p_debug(session_id, is_outbound, "read_frame", &err);
                             break;
                         }
                     };
                     if let Err(err) = handle_wire_message(msg, session_id, &ctx, &out_tx, &bulk_tx, &mut session).await {
+                        if matches!(err, P2pError::Protocol(ref m) if m.contains("stalled in-flight"))
+                            && let Some(guard) = outbound_guard.as_mut()
+                        {
+                            guard.mark_sync_stalled();
+                        }
                         log_p2p_debug(session_id, is_outbound, "handle_wire_message", &err);
                         break;
                     }
@@ -786,6 +909,12 @@ where
     drop(bulk_tx);
     writer_handle.abort();
     Ok(())
+}
+
+fn publish_sync_state(ctx: &SessionSharedCtx, session_id: u64, session: &PeerSessionState) {
+    if let Ok(mut reg) = ctx.peers.lock() {
+        reg.set_sync_state(session_id, session.sync_state());
+    }
 }
 
 async fn send_msg(out_tx: &mpsc::Sender<WireMessage>, msg: WireMessage) -> Result<()> {
@@ -906,60 +1035,116 @@ async fn handle_wire_message(
             })
             .await
             .map_err(|_| P2pError::Protocol("blocking task panicked".into()))??;
-            if !headers.is_empty() {
-                send_msg(out_tx, WireMessage::Headers(headers)).await?;
-            }
+            // Always reply (even with empty Headers) so caught-up peers at exact 2,000-block
+            // multiples clear HEADER_WAVE_SYNC_GRACE immediately without waiting 15s.
+            send_msg(out_tx, WireMessage::Headers(headers)).await?;
         }
 
         WireMessage::Headers(headers) => {
-            if headers.is_empty() {
-                session.more_headers_expected = false;
+            let is_expected =
+                session.awaiting_initial_headers || session.awaiting_headers_until.is_some();
+            if !headers.is_empty() && !is_expected && !session.take_headers_token(now) {
                 return Ok(());
             }
-            // Pre-validate PoW, network max_target ceiling, and strict contiguity OUTSIDE ctx.engine lock.
-            let header_count = headers.len();
-            let first_prev = headers[0].prev_block_hash;
-            let mut validated_hashes = Vec::with_capacity(header_count);
-            for (idx, hdr) in headers.iter().enumerate() {
-                let target = compact_to_target(hdr.bits)?;
-                if target > session.max_target {
-                    return Err(P2pError::Protocol(
-                        "header bits exceed network max target".into(),
-                    ));
+            session.awaiting_initial_headers = false;
+            session.awaiting_headers_until = None;
+            if headers.is_empty() {
+                session.more_headers_expected = false;
+                if session.pending_blocks.is_empty() && session.in_flight_blocks.is_empty() {
+                    session.sync_heavier_than_tip = false;
                 }
-                let h = hdr.block_hash();
-                if !hash_meets_target(&h, hdr.bits)? {
-                    return Err(P2pError::Protocol("header failed PoW check".into()));
-                }
-                if idx > 0 && hdr.prev_block_hash != validated_hashes[idx - 1] {
-                    return Err(P2pError::Protocol("non-contiguous headers batch".into()));
-                }
-                validated_hashes.push(h);
+                publish_sync_state(ctx, session_id, session);
+                return Ok(());
             }
 
+            let header_count = headers.len();
+            let first_prev = headers[0].prev_block_hash;
+            let max_target = session.max_target;
             let in_flight_snapshot: HashSet<Hash384> =
                 session.in_flight_blocks.keys().copied().collect();
+            let prev_anchor_work = session.verified_header_works.get(&first_prev).copied();
             let mut pending = std::mem::take(&mut session.pending_blocks);
             let eng_c = Arc::clone(&ctx.engine);
             let (pending, res) = tokio::task::spawn_blocking(move || {
+                // Pre-validate PoW, network max_target ceiling, exact work, and strict contiguity
+                // off the Tokio worker pool AND OUTSIDE ctx.engine lock.
+                let mut validated: Vec<(Hash384, U384)> = Vec::with_capacity(header_count);
+                for (idx, hdr) in headers.iter().enumerate() {
+                    let target = match compact_to_target(hdr.bits) {
+                        Ok(t) => t,
+                        Err(e) => return (pending, Err(P2pError::Consensus(e))),
+                    };
+                    if target > max_target {
+                        return (
+                            pending,
+                            Err(P2pError::Protocol(
+                                "header bits exceed network max target".into(),
+                            )),
+                        );
+                    }
+                    let h = hdr.block_hash();
+                    match hash_meets_target(&h, hdr.bits) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return (
+                                pending,
+                                Err(P2pError::Protocol("header failed PoW check".into())),
+                            );
+                        }
+                        Err(e) => return (pending, Err(P2pError::Consensus(e))),
+                    }
+                    if idx > 0 && hdr.prev_block_hash != validated[idx - 1].0 {
+                        return (
+                            pending,
+                            Err(P2pError::Protocol("non-contiguous headers batch".into())),
+                        );
+                    }
+                    let work = match block_work(hdr.bits) {
+                        Ok(w) => w,
+                        Err(e) => return (pending, Err(P2pError::Consensus(e))),
+                    };
+                    validated.push((h, work));
+                }
+
                 let eng = match eng_c.lock() {
                     Ok(g) => g,
                     Err(_) => return (pending, Err(P2pError::Protocol("lock".into()))),
                 };
-                // Anchor check prevents unanchored headers from poisoning PendingBlockQueue.
-                let prev_in_store = match eng.chain.store().get_header(&first_prev) {
-                    Ok(opt) => opt.is_some(),
+                // Anchor check (including invalid-chain rejection) prevents poisoning PendingBlockQueue.
+                let prev_invalid = match eng.chain.store().is_marked_invalid(&first_prev) {
+                    Ok(flag) => flag,
                     Err(e) => return (pending, Err(P2pError::Consensus(e))),
                 };
-                let anchored = prev_in_store
+                if prev_invalid {
+                    return (pending, Ok((false, false, Vec::new(), false)));
+                }
+                let prev_rec = match eng.chain.store().get_header(&first_prev) {
+                    Ok(opt) => opt,
+                    Err(e) => return (pending, Err(P2pError::Consensus(e))),
+                };
+                let anchored = prev_rec.is_some()
                     || in_flight_snapshot.contains(&first_prev)
                     || pending.contains(&first_prev);
                 if !anchored {
-                    return (pending, Ok((false, false)));
+                    return (pending, Ok((false, false, Vec::new(), false)));
                 }
+
+                let mut running_work = prev_rec.map(|r| r.chainwork).or(prev_anchor_work);
+                let (_, _, active_tip_work) = match eng.chain.tip_info() {
+                    Ok(info) => info,
+                    Err(e) => return (pending, Err(P2pError::Consensus(e))),
+                };
+
                 let mut truncated = false;
-                for h in validated_hashes {
+                let mut accepted_works: Vec<(Hash384, U384)> = Vec::new();
+                let mut accepted_max_work: Option<U384> = None;
+                for (h, w) in validated {
+                    running_work = running_work.map(|acc| acc.saturating_add(w));
                     if in_flight_snapshot.contains(&h) || pending.contains(&h) {
+                        if let Some(cw) = running_work {
+                            accepted_max_work = Some(cw);
+                            accepted_works.push((h, cw));
+                        }
                         continue;
                     }
                     if pending.is_full() {
@@ -972,21 +1157,50 @@ async fn handle_wire_message(
                     ) {
                         (Ok(None), Ok(false)) => {
                             let _ = pending.push_unique(h);
+                            if let Some(cw) = running_work {
+                                accepted_max_work = Some(cw);
+                                accepted_works.push((h, cw));
+                            }
                         }
-                        (Ok(_), Ok(_)) => {}
+                        (Ok(Some(rec)), Ok(false)) => {
+                            running_work = Some(rec.chainwork);
+                            accepted_max_work = Some(rec.chainwork);
+                        }
+                        (Ok(_), Ok(true)) => break,
                         (Err(e), _) | (_, Err(e)) => return (pending, Err(P2pError::Consensus(e))),
                     }
                 }
-                (pending, Ok((true, truncated)))
+                let heavier_than_tip = accepted_max_work.is_some_and(|w| w > active_tip_work);
+                (
+                    pending,
+                    Ok((true, truncated, accepted_works, heavier_than_tip)),
+                )
             })
             .await
             .map_err(|_| P2pError::Protocol("blocking task panicked".into()))?;
             session.pending_blocks = pending;
-            let (anchored, truncated) = res?;
+            let (anchored, truncated, accepted_works, heavier_than_tip) = res?;
             if anchored {
-                session.more_headers_expected = truncated || header_count >= MAX_HEADERS_PER_MSG;
+                for (h, cw) in accepted_works {
+                    if session.verified_header_works.len() < MAX_VERIFIED_HEADER_WORKS
+                        || session.verified_header_works.contains_key(&h)
+                    {
+                        session.verified_header_works.insert(h, cw);
+                    }
+                }
+                let has_queued =
+                    !session.pending_blocks.is_empty() || !session.in_flight_blocks.is_empty();
+                session.more_headers_expected =
+                    has_queued && (truncated || header_count >= MAX_HEADERS_PER_MSG);
+                session.sync_heavier_than_tip =
+                    heavier_than_tip || (session.sync_heavier_than_tip && has_queued);
                 maybe_dispatch_queued_blocks(ctx, out_tx, session).await?;
+                if session.pending_blocks.is_empty() && session.in_flight_blocks.is_empty() {
+                    session.more_headers_expected = false;
+                    session.sync_heavier_than_tip = false;
+                }
             }
+            publish_sync_state(ctx, session_id, session);
         }
 
         WireMessage::GetBlocks(hashes) => {
@@ -1231,6 +1445,7 @@ async fn process_received_block(
 
     let now_inst = Instant::now();
     let _ = session.in_flight_blocks.remove(&received_hash);
+    let _ = session.verified_header_works.remove(&received_hash);
     if session.has_stalled_in_flight(now_inst) {
         return Err(P2pError::Protocol(
             "peer stalled in-flight block request".into(),
@@ -1279,38 +1494,19 @@ async fn process_received_block(
             }
             // Drain queued headers in pipelined GetBlocks waves before requesting more Headers.
             maybe_dispatch_queued_blocks(ctx, out_tx, session).await?;
-            if session.in_flight_blocks.is_empty()
-                && session.pending_blocks.is_empty()
-                && let Some(locator) = locator
-            {
+            if session.in_flight_blocks.is_empty() && session.pending_blocks.is_empty() {
+                let had_more = session.more_headers_expected;
+                let was_heavier = session.sync_heavier_than_tip;
                 session.more_headers_expected = false;
-                send_msg(
-                    out_tx,
-                    WireMessage::GetHeaders {
-                        locator,
-                        stop_hash: Hash384::ZERO,
-                    },
-                )
-                .await?;
-            }
-        }
-        BlockAdmitOutcome::SideBranchOrDuplicate => {
-            // Keep draining queued IBD/reorg hashes even when side-branch or duplicate blocks arrive.
-            maybe_dispatch_queued_blocks(ctx, out_tx, session).await?;
-            if session.in_flight_blocks.is_empty()
-                && session.pending_blocks.is_empty()
-                && session.more_headers_expected
-            {
-                session.more_headers_expected = false;
-                let eng_c = Arc::clone(&ctx.engine);
-                if let Ok(Ok(locator)) = tokio::task::spawn_blocking(move || {
-                    let eng = eng_c
-                        .lock()
-                        .map_err(|_| P2pError::Protocol("lock".into()))?;
-                    eng.build_locator()
-                })
-                .await
-                {
+                session.sync_heavier_than_tip = false;
+                session.verified_header_works.clear();
+                if had_more && was_heavier {
+                    session.awaiting_headers_until = Some(Instant::now() + HEADER_WAVE_SYNC_GRACE);
+                } else if !session.awaiting_initial_headers {
+                    session.awaiting_headers_until = None;
+                }
+                publish_sync_state(ctx, from_peer, session);
+                if let Some(locator) = locator {
                     send_msg(
                         out_tx,
                         WireMessage::GetHeaders {
@@ -1320,6 +1516,47 @@ async fn process_received_block(
                     )
                     .await?;
                 }
+            } else {
+                publish_sync_state(ctx, from_peer, session);
+            }
+        }
+        BlockAdmitOutcome::SideBranchOrDuplicate => {
+            // Keep draining queued IBD/reorg hashes even when side-branch or duplicate blocks arrive.
+            maybe_dispatch_queued_blocks(ctx, out_tx, session).await?;
+            if session.in_flight_blocks.is_empty() && session.pending_blocks.is_empty() {
+                let had_more = session.more_headers_expected;
+                let was_heavier = session.sync_heavier_than_tip;
+                session.more_headers_expected = false;
+                session.sync_heavier_than_tip = false;
+                session.verified_header_works.clear();
+                if had_more && was_heavier {
+                    session.awaiting_headers_until = Some(Instant::now() + HEADER_WAVE_SYNC_GRACE);
+                } else if !session.awaiting_initial_headers {
+                    session.awaiting_headers_until = None;
+                }
+                publish_sync_state(ctx, from_peer, session);
+                if had_more {
+                    let eng_c = Arc::clone(&ctx.engine);
+                    if let Ok(Ok(locator)) = tokio::task::spawn_blocking(move || {
+                        let eng = eng_c
+                            .lock()
+                            .map_err(|_| P2pError::Protocol("lock".into()))?;
+                        eng.build_locator()
+                    })
+                    .await
+                    {
+                        send_msg(
+                            out_tx,
+                            WireMessage::GetHeaders {
+                                locator,
+                                stop_hash: Hash384::ZERO,
+                            },
+                        )
+                        .await?;
+                    }
+                }
+            } else {
+                publish_sync_state(ctx, from_peer, session);
             }
         }
         BlockAdmitOutcome::Orphan(Some(locator)) => {
@@ -1328,12 +1565,27 @@ async fn process_received_block(
                 .last_orphan_getheaders
                 .is_some_and(|t| now.saturating_duration_since(t) < ORPHAN_GETHEADERS_COOLDOWN)
             {
+                if session.in_flight_blocks.is_empty() && session.pending_blocks.is_empty() {
+                    session.more_headers_expected = false;
+                    session.sync_heavier_than_tip = false;
+                    session.verified_header_works.clear();
+                }
+                publish_sync_state(ctx, from_peer, session);
                 return Ok(());
             }
+            let was_heavier = session.sync_heavier_than_tip;
             session.last_orphan_getheaders = Some(now);
             session.in_flight_blocks.clear();
             session.pending_blocks.clear();
+            session.verified_header_works.clear();
             session.more_headers_expected = false;
+            session.sync_heavier_than_tip = false;
+            if was_heavier && session.is_outbound {
+                session.awaiting_headers_until = Some(now + HEADER_WAVE_SYNC_GRACE);
+            } else if !session.awaiting_initial_headers {
+                session.awaiting_headers_until = None;
+            }
+            publish_sync_state(ctx, from_peer, session);
             send_msg(
                 out_tx,
                 WireMessage::GetHeaders {
@@ -1384,6 +1636,7 @@ async fn maybe_dispatch_queued_blocks(
             Err(_) => return (pending, Err(P2pError::Protocol("lock".into()))),
         };
         let mut batch = Vec::with_capacity(budget);
+        let mut skipped = Vec::new();
         while batch.len() < budget {
             let Some(h) = pending.pop_front() else {
                 break;
@@ -1396,16 +1649,19 @@ async fn maybe_dispatch_queued_blocks(
                 eng.chain.store().is_marked_invalid(&h),
             ) {
                 (Ok(None), Ok(false)) => batch.push(h),
-                (Ok(_), Ok(_)) => {}
+                (Ok(_), Ok(_)) => skipped.push(h),
                 (Err(e), _) | (_, Err(e)) => return (pending, Err(P2pError::Consensus(e))),
             }
         }
-        (pending, Ok(batch))
+        (pending, Ok((batch, skipped)))
     })
     .await
     .map_err(|_| P2pError::Protocol("blocking task panicked".into()))?;
     session.pending_blocks = pending;
-    let batch = batch_res?;
+    let (batch, skipped) = batch_res?;
+    for h in skipped {
+        session.verified_header_works.remove(&h);
+    }
 
     if batch.is_empty() {
         return Ok(());

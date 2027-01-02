@@ -466,6 +466,17 @@ impl PeerBook {
         self.active_outbound.len()
     }
 
+    /// Returns `true` if at least one registered seed (default or operator-added) can be dialed
+    /// under the current Tor proxy setting.
+    pub fn has_dialable_seed(&self, has_tor_proxy: bool) -> bool {
+        self.seeds.values().any(|dial_spec| {
+            has_tor_proxy
+                || PeerEndpoint::parse_target(dial_spec)
+                    .map(|p| !matches!(p.endpoint, PeerEndpoint::Onion { .. }))
+                    .unwrap_or(false)
+        })
+    }
+
     pub fn try_begin_dial(&mut self, canonical_key: &str) -> bool {
         if self.self_endpoints.contains(canonical_key)
             || self.active_outbound.contains(canonical_key)
@@ -526,6 +537,31 @@ impl PeerBook {
                 (1, now + Duration::from_secs(BASE_BACKOFF_SECS)),
             );
         }
+    }
+
+    /// Penalize an outbound peer that stalled during IBD (silent after claiming a higher tip in
+    /// `Version` or timed out serving `GetBlocks`): demotes non-seed peers out of `tried` and
+    /// applies escalating exponential backoff (prevents 2s reconnect mining-halt hot-loops).
+    pub fn mark_sync_stalled(&mut self, canonical_key: &str, now: Instant) {
+        self.active_outbound.remove(canonical_key);
+        self.in_flight_dials.remove(canonical_key);
+        if !self.seeds.contains_key(canonical_key) && self.tried_set.remove(canonical_key) {
+            self.tried_queue.retain(|k| k != canonical_key);
+        }
+        let prev_failures = self
+            .backoff
+            .get(canonical_key)
+            .map(|(f, _)| *f)
+            .unwrap_or(0);
+        // Start sync-stall penalty at >= 32s (shift=4) and double up to MAX_BACKOFF_SECS.
+        let failures = prev_failures.max(4).saturating_add(1);
+        let shift = failures.saturating_sub(1).min(9);
+        let delay = (BASE_BACKOFF_SECS << shift).min(MAX_BACKOFF_SECS);
+        self.prune_backoff(now);
+        self.backoff.insert(
+            canonical_key.to_string(),
+            (failures, now + Duration::from_secs(delay)),
+        );
     }
 
     /// Return eligible disconnected seeds + shuffled `tried`/`new` peers whose backoff timer has
@@ -610,6 +646,7 @@ pub(crate) struct OutboundSessionGuard {
     peer_book: Arc<Mutex<PeerBook>>,
     canonical_key: String,
     connected_at: Option<Instant>,
+    sync_stalled: bool,
 }
 
 impl OutboundSessionGuard {
@@ -618,6 +655,7 @@ impl OutboundSessionGuard {
             peer_book,
             canonical_key,
             connected_at: None,
+            sync_stalled: false,
         }
     }
 
@@ -631,13 +669,19 @@ impl OutboundSessionGuard {
             book.mark_dial_succeeded(&self.canonical_key, allow_local_for_tests);
         }
     }
+
+    pub(crate) fn mark_sync_stalled(&mut self) {
+        self.sync_stalled = true;
+    }
 }
 
 impl Drop for OutboundSessionGuard {
     fn drop(&mut self) {
         let now = Instant::now();
         if let Ok(mut book) = self.peer_book.lock() {
-            if let Some(started) = self.connected_at {
+            if self.sync_stalled {
+                book.mark_sync_stalled(&self.canonical_key, now);
+            } else if let Some(started) = self.connected_at {
                 book.mark_disconnected(&self.canonical_key, now.duration_since(started), now);
             } else {
                 book.mark_dial_failed(&self.canonical_key, now);

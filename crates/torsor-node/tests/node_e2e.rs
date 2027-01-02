@@ -434,3 +434,274 @@ async fn continuous_multithread_cpu_miner_mines_broadcasts_and_stops_cleanly() {
     node_miner.shutdown();
     node_follower.shutdown();
 }
+
+#[tokio::test]
+async fn cpu_miner_pauses_during_ibd_and_resumes_on_canonical_tip() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+    use tokio::time::sleep;
+    use torsor_consensus::{ChainParams, ChainState};
+    use torsor_crypto::sha3_384;
+    use torsor_gateway::{ChallengeConfig, GatewayConfig, serve_gateway};
+    use torsor_node::{MinerConfig, NodeRpcClient, spawn_cpu_miner};
+    use torsor_p2p::wire::{
+        MAX_HANDSHAKE_FRAME_BYTES, MAX_P2P_FRAME_BYTES, P2P_PROTOCOL_VERSION, WireMessage,
+        read_frame, write_frame,
+    };
+    use torsor_p2p::{P2pConfig, P2pNode, PqcTlsIdentity, SharedChainEngine};
+
+    let dir = tempdir().unwrap();
+    let seed_chain = ChainState::open(dir.path().join("seed.redb"), ChainParams::devnet()).unwrap();
+    let genesis_hash = seed_chain.params().genesis_block.block_hash();
+    let miner_chain =
+        ChainState::open(dir.path().join("miner.redb"), ChainParams::devnet()).unwrap();
+    let eng_seed = Arc::new(Mutex::new(SharedChainEngine::new(seed_chain)));
+    let eng_miner = Arc::new(Mutex::new(SharedChainEngine::new(miner_chain)));
+
+    let node_miner = Arc::new(
+        P2pNode::start(
+            Arc::clone(&eng_miner),
+            P2pConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                tor_socks5_proxy: None,
+                allow_future_timestamps_for_tests: true,
+                allow_local_gossip_for_tests: false,
+            },
+        )
+        .await
+        .unwrap(),
+    );
+
+    let (gw_addr, gw_handle) = serve_gateway(
+        Arc::clone(&eng_miner),
+        Some(Arc::clone(&node_miner)),
+        GatewayConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            challenge: ChallengeConfig::default(),
+            enable_faucet: false,
+            enable_mining_rpc: false,
+            portal_dir: None,
+            rate_limit_per_min: 120,
+        },
+    )
+    .await
+    .unwrap();
+    let rpc = NodeRpcClient::new(&format!("http://{gw_addr}"), false).unwrap();
+
+    // 1. Deterministic IBD pause proof: controlled outbound peer announces tip_height=500 and
+    //    holds back its Headers reply while the CPU miner is running -> ZERO blocks may be mined
+    //    while is_syncing() == true, and /api/v1/status MUST report syncing: true.
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let (release_headers_tx, release_headers_rx) = oneshot::channel::<()>();
+    let mock_task = tokio::spawn(async move {
+        let id = PqcTlsIdentity::generate().unwrap();
+        let (tcp, _) = mock_listener.accept().await.unwrap();
+        let mut tls = id.acceptor().accept(tcp).await.unwrap();
+        let _peer_ver = read_frame(
+            &mut tls,
+            Network::Devnet,
+            MAX_HANDSHAKE_FRAME_BYTES,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        write_frame(
+            &mut tls,
+            Network::Devnet,
+            &WireMessage::Version {
+                protocol_version: P2P_PROTOCOL_VERSION,
+                network: Network::Devnet,
+                genesis_hash,
+                tip_height: 500,
+                session_nonce: 0x1122_3344_5566_7788,
+                user_agent: "mock-ibd-peer/0.1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        write_frame(&mut tls, Network::Devnet, &WireMessage::VerAck)
+            .await
+            .unwrap();
+        let _peer_verack = read_frame(
+            &mut tls,
+            Network::Devnet,
+            MAX_HANDSHAKE_FRAME_BYTES,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        // Wait for the test harness to verify mining remained paused at height 0, then reply
+        // Headers([]) so is_syncing() clears immediately.
+        let _ = release_headers_rx.await;
+        // Drain GetAddr / GetHeaders before replying empty Headers.
+        for _ in 0..2 {
+            let msg = read_frame(
+                &mut tls,
+                Network::Devnet,
+                MAX_P2P_FRAME_BYTES,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            if matches!(msg, WireMessage::GetHeaders { .. }) {
+                break;
+            }
+        }
+        write_frame(&mut tls, Network::Devnet, &WireMessage::Headers(vec![]))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(100)).await;
+    });
+
+    node_miner
+        .connect_peer(&mock_addr.to_string())
+        .await
+        .unwrap();
+    for _ in 0..80 {
+        if node_miner.is_syncing() {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        node_miner.is_syncing(),
+        "outbound peer advertising tip_height=500 must activate is_syncing()"
+    );
+    let st_syncing = rpc.status().await.unwrap();
+    assert!(
+        st_syncing.syncing,
+        "GET /api/v1/status must expose syncing=true during active IBD"
+    );
+
+    let miner_reward = sha3_384(b"ibd-miner-reward");
+    let mut miner = spawn_cpu_miner(
+        Arc::clone(&eng_miner),
+        Arc::clone(&node_miner),
+        MinerConfig {
+            reward_script_hash: miner_reward,
+            threads: 2,
+            allow_future_for_tests: true,
+            log_blocks: false,
+        },
+    )
+    .unwrap();
+
+    // Hold for 300ms while syncing=true: 2-thread devnet miner would normally mine dozens of blocks,
+    // so height remaining 0 deterministically proves CPU mining is paused!
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        eng_miner.lock().unwrap().chain.tip_info().unwrap().1,
+        0,
+        "CPU miner MUST NOT mine blocks while is_syncing() is true"
+    );
+
+    // Release empty Headers([]) from mock peer -> is_syncing() clears and miner resumes immediately.
+    let _ = release_headers_tx.send(());
+    let _ = mock_task.await;
+    for _ in 0..80 {
+        if !node_miner.is_syncing() && eng_miner.lock().unwrap().chain.tip_info().unwrap().1 >= 1 {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!node_miner.is_syncing());
+    assert!(
+        eng_miner.lock().unwrap().chain.tip_info().unwrap().1 >= 1,
+        "CPU miner must resume mining once Headers([]) clears is_syncing()"
+    );
+
+    // 2. End-to-end IBD convergence: seed pre-mines 60 canonical blocks (#1..#60); miner syncs,
+    //    reorgs onto #60, mines canonical #61..#63+ on top, and propagates to seed.
+    let seed_reward = sha3_384(b"ibd-seed-reward");
+    let mut ts = eng_seed
+        .lock()
+        .unwrap()
+        .chain
+        .params()
+        .genesis_block
+        .header
+        .timestamp
+        + 60;
+    for _ in 1..=60 {
+        let mut eng = eng_seed.lock().unwrap();
+        let b = eng.chain.mine_next_block(seed_reward, vec![], ts).unwrap();
+        eng.admit_block(&b, ts).unwrap();
+        ts += 60;
+    }
+    let seed_tip_60 = eng_seed.lock().unwrap().chain.tip_info().unwrap().0;
+
+    let node_seed = Arc::new(
+        P2pNode::start(
+            Arc::clone(&eng_seed),
+            P2pConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                tor_socks5_proxy: None,
+                allow_future_timestamps_for_tests: true,
+                allow_local_gossip_for_tests: false,
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    node_miner
+        .connect_peer(&node_seed.local_addr.to_string())
+        .await
+        .unwrap();
+
+    for _ in 0..300 {
+        if eng_seed.lock().unwrap().chain.tip_info().unwrap().1 >= 63 {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    miner.shutdown();
+
+    let seed_h = eng_seed.lock().unwrap().chain.tip_info().unwrap().1;
+    assert!(
+        seed_h >= 63,
+        "miner should finish IBD to #60 and propagate mined blocks #61..#63+ to seed (got {seed_h})"
+    );
+    let miner_hash_at_60 = eng_miner
+        .lock()
+        .unwrap()
+        .chain
+        .store()
+        .get_block_hash_at_height(60)
+        .unwrap();
+    assert_eq!(
+        miner_hash_at_60,
+        Some(seed_tip_60),
+        "miner must build on top of seed's exact canonical block #60"
+    );
+
+    let hash_61 = eng_seed
+        .lock()
+        .unwrap()
+        .chain
+        .store()
+        .get_block_hash_at_height(61)
+        .unwrap()
+        .unwrap();
+    let blk_61 = eng_seed
+        .lock()
+        .unwrap()
+        .chain
+        .store()
+        .get_block(&hash_61)
+        .unwrap()
+        .unwrap();
+    assert_eq!(blk_61.transactions[0].outputs[0].script_hash, miner_reward);
+
+    // 3. Verify /api/v1/status exposes `syncing: false` once caught up.
+    let st = rpc.status().await.unwrap();
+    assert!(!st.syncing);
+    assert!(st.tip_height >= 63);
+
+    gw_handle.abort();
+    node_miner.shutdown();
+    node_seed.shutdown();
+}

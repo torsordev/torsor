@@ -1,5 +1,7 @@
 # Torsor (TORS) — Native Post-Quantum UTXO Blockchain (NIST Category 3)
 
+[![CI](https://github.com/torsordev/torsor/actions/workflows/ci.yml/badge.svg)](https://github.com/torsordev/torsor/actions/workflows/ci.yml) · **[Public Testnet Mining Guide (Beginners & Experts)](https://torsordev.github.io/torsor/)**
+
 **Torsor (`TORS`)** is a Bitcoin-inspired, permissionless Proof-of-Work UTXO blockchain built from scratch in Rust with **homogeneous NIST Category 3 Post-Quantum Cryptography** across every layer — consensus, signatures, HD wallets, and peer-to-peer transport.
 
 - **0% Premine · 0% Founder/Dev Tax · 0% ICO/Presale** — 100% Proof-of-Work fair launch.

@@ -158,17 +158,67 @@ impl SharedChainEngine {
     }
 }
 
+/// Per-peer Initial Block Download (IBD) synchronization state used to pause CPU mining
+/// while catching up to a cryptographically heavier PoW peer chain.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PeerSyncState {
+    /// Active download of PoW-validated headers/blocks whose cumulative chainwork strictly
+    /// exceeds our active tip.
+    pub(crate) downloading: bool,
+    /// Strictly bounded deadline while awaiting a `Headers` reply after either:
+    /// - an outbound handshake where `remote_tip_height > local_tip_height`, or
+    /// - completing a full `MAX_HEADERS_PER_MSG` wave on a heavier PoW chain.
+    ///
+    /// Cleared immediately on the next `Headers` message or peer disconnect.
+    pub(crate) awaiting_headers_until: Option<Instant>,
+}
+
+impl PeerSyncState {
+    pub(crate) fn is_active(&self, now: Instant) -> bool {
+        self.downloading
+            || self
+                .awaiting_headers_until
+                .is_some_and(|deadline| now < deadline)
+    }
+}
+
+struct PeerEntry {
+    tx: mpsc::Sender<WireMessage>,
+    is_outbound: bool,
+    sync: PeerSyncState,
+}
+
 #[derive(Default)]
 pub(crate) struct PeerRegistry {
     next_id: u64,
-    peers: HashMap<u64, mpsc::Sender<WireMessage>>,
+    peers: HashMap<u64, PeerEntry>,
+    bootstrap_grace_until: Option<Instant>,
 }
 
 impl PeerRegistry {
-    pub(crate) fn register(&mut self, tx: mpsc::Sender<WireMessage>) -> u64 {
+    pub(crate) fn register(
+        &mut self,
+        tx: mpsc::Sender<WireMessage>,
+        is_outbound: bool,
+        initial_sync: PeerSyncState,
+    ) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        self.peers.insert(id, tx);
+        if is_outbound {
+            self.bootstrap_grace_until = None;
+        }
+        self.peers.insert(
+            id,
+            PeerEntry {
+                tx,
+                is_outbound,
+                sync: if is_outbound {
+                    initial_sync
+                } else {
+                    PeerSyncState::default()
+                },
+            },
+        );
         id
     }
 
@@ -176,12 +226,38 @@ impl PeerRegistry {
         self.peers.remove(&id);
     }
 
+    pub(crate) fn set_sync_state(&mut self, id: u64, state: PeerSyncState) {
+        if let Some(entry) = self.peers.get_mut(&id)
+            && entry.is_outbound
+        {
+            entry.sync = state;
+        }
+    }
+
+    pub(crate) fn set_bootstrap_grace(&mut self, deadline: Instant) {
+        if !self.peers.values().any(|p| p.is_outbound) {
+            self.bootstrap_grace_until = Some(deadline);
+        }
+    }
+
+    /// Only outbound peers (or the bounded startup dial grace while 0 outbound peers are
+    /// connected) can report `is_syncing() == true`, preventing unauthenticated inbound peers
+    /// from halting local CPU mining via unsolicited `Headers` or fake `Version` messages.
+    pub(crate) fn is_syncing(&self, now: Instant) -> bool {
+        if !self.peers.values().any(|p| p.is_outbound) {
+            return self.bootstrap_grace_until.is_some_and(|d| now < d);
+        }
+        self.peers
+            .values()
+            .any(|p| p.is_outbound && p.sync.is_active(now))
+    }
+
     pub(crate) fn broadcast(&self, msg: WireMessage, exclude_peer: Option<u64>) {
-        for (&id, tx) in &self.peers {
+        for (&id, entry) in &self.peers {
             if Some(id) == exclude_peer {
                 continue;
             }
-            let _ = tx.try_send(msg.clone());
+            let _ = entry.tx.try_send(msg.clone());
         }
     }
 
@@ -436,5 +512,78 @@ mod tests {
             let pushed = q.push_unique(h);
             assert_eq!(pushed, i < MAX_PENDING_BLOCK_QUEUE);
         }
+    }
+
+    #[test]
+    fn peer_registry_sync_state_and_bootstrap_grace_transitions() {
+        let mut reg = PeerRegistry::default();
+        let now = Instant::now();
+        assert!(!reg.is_syncing(now));
+
+        // Bootstrap grace holds while outbound_count == 0 and before deadline.
+        let grace_deadline = now + Duration::from_secs(10);
+        reg.set_bootstrap_grace(grace_deadline);
+        assert!(reg.is_syncing(now));
+        assert!(!reg.is_syncing(grace_deadline));
+
+        // An inbound peer MUST NOT clear bootstrap grace or set is_syncing() on its own.
+        let (tx_in, _rx_in) = mpsc::channel(4);
+        let id_in = reg.register(
+            tx_in,
+            false,
+            PeerSyncState {
+                downloading: true,
+                awaiting_headers_until: Some(now + Duration::from_secs(60)),
+            },
+        );
+        assert!(reg.is_syncing(now));
+        assert!(!reg.is_syncing(grace_deadline));
+        reg.set_sync_state(
+            id_in,
+            PeerSyncState {
+                downloading: true,
+                awaiting_headers_until: None,
+            },
+        );
+        assert!(!reg.is_syncing(grace_deadline));
+
+        // Registering first outbound peer atomically clears bootstrap grace and applies peer state.
+        let (tx1, _rx1) = mpsc::channel(4);
+        let id1 = reg.register(tx1, true, PeerSyncState::default());
+        assert!(!reg.is_syncing(now));
+
+        // Active PoW download on outbound peer reports syncing until cleared or disconnected.
+        reg.set_sync_state(
+            id1,
+            PeerSyncState {
+                downloading: true,
+                awaiting_headers_until: None,
+            },
+        );
+        assert!(reg.is_syncing(now));
+
+        // Bounded awaiting_headers deadline expires cleanly even without a Headers reply.
+        let header_deadline = now + Duration::from_secs(5);
+        reg.set_sync_state(
+            id1,
+            PeerSyncState {
+                downloading: false,
+                awaiting_headers_until: Some(header_deadline),
+            },
+        );
+        assert!(reg.is_syncing(now));
+        assert!(!reg.is_syncing(header_deadline));
+
+        // Unregister removes peer sync state immediately.
+        reg.set_sync_state(
+            id1,
+            PeerSyncState {
+                downloading: true,
+                awaiting_headers_until: None,
+            },
+        );
+        reg.unregister(id1);
+        assert!(!reg.is_syncing(now));
+        reg.unregister(id_in);
     }
 }

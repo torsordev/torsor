@@ -11,6 +11,18 @@ set -euo pipefail
 # - Zero path/identity/toolchain/MAC/IP strings embedded in compiled target/release binaries
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+CI_MODE=0
+if [ "$#" -gt 1 ]; then
+  echo "[FAIL] Usage: $0 [--ci]" >&2
+  exit 2
+elif [ "$#" -eq 1 ]; then
+  if [ "$1" = "--ci" ]; then
+    CI_MODE=1
+  else
+    echo "[FAIL] Unknown argument: $1 (expected --ci)" >&2
+    exit 2
+  fi
+fi
 LOCAL_USER="$(whoami 2>/dev/null || true)"
 LOCAL_FULLNAME="$(id -F 2>/dev/null || true)"
 LOCAL_HOST="$(hostname -s 2>/dev/null || true)"
@@ -22,33 +34,35 @@ echo "[hygiene] Auditing git metadata, source files, macOS metadata, and release
 
 # 1. Git hygiene
 if git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  GIT_NAME="$(git -C "$REPO_ROOT" config --local --get user.name || true)"
-  GIT_EMAIL="$(git -C "$REPO_ROOT" config --local --get user.email || true)"
-  GIT_GPGSIGN="$(git -C "$REPO_ROOT" config --local --get commit.gpgsign || true)"
-  GIT_TAGSIGN="$(git -C "$REPO_ROOT" config --local --get tag.gpgsign || true)"
-  GIT_SIGNKEY="$(git -C "$REPO_ROOT" config --local --get user.signingkey || true)"
+  if [ "$CI_MODE" -eq 0 ]; then
+    GIT_NAME="$(git -C "$REPO_ROOT" config --local --get user.name || true)"
+    GIT_EMAIL="$(git -C "$REPO_ROOT" config --local --get user.email || true)"
+    GIT_GPGSIGN="$(git -C "$REPO_ROOT" config --local --get commit.gpgsign || true)"
+    GIT_TAGSIGN="$(git -C "$REPO_ROOT" config --local --get tag.gpgsign || true)"
+    GIT_SIGNKEY="$(git -C "$REPO_ROOT" config --local --get user.signingkey || true)"
 
-  if [ -z "$GIT_NAME" ] || [ -z "$GIT_EMAIL" ]; then
-    echo "[FAIL] Local git user.name or user.email is not set (risk of leaking global git config)."
-    FAIL=1
-  else
-    echo "[OK]   Local git identity: $GIT_NAME <$GIT_EMAIL>"
-  fi
+    if [ -z "$GIT_NAME" ] || [ -z "$GIT_EMAIL" ]; then
+      echo "[FAIL] Local git user.name or user.email is not set (risk of leaking global git config)."
+      FAIL=1
+    else
+      echo "[OK]   Local git identity: $GIT_NAME <$GIT_EMAIL>"
+    fi
 
-  if [ "$GIT_GPGSIGN" != "false" ] || [ "$GIT_TAGSIGN" != "false" ] || [ -n "$GIT_SIGNKEY" ]; then
-    echo "[FAIL] Set local git commit.gpgsign=false and tag.gpgsign=false (and unset user.signingkey) to prevent personal key signing."
-    FAIL=1
-  else
-    echo "[OK]   Local git commit/tag GPG/SSH auto-signing disabled."
-  fi
+    if [ "$GIT_GPGSIGN" != "false" ] || [ "$GIT_TAGSIGN" != "false" ] || [ -n "$GIT_SIGNKEY" ]; then
+      echo "[FAIL] Set local git commit.gpgsign=false and tag.gpgsign=false (and unset user.signingkey) to prevent personal key signing."
+      FAIL=1
+    else
+      echo "[OK]   Local git commit/tag GPG/SSH auto-signing disabled."
+    fi
 
-  if [ -n "$LOCAL_USER" ] && [ "${#LOCAL_USER}" -ge 3 ] && { printf '%s\n' "$GIT_NAME" | grep -qiF -- "$LOCAL_USER" || printf '%s\n' "$GIT_EMAIL" | grep -qiF -- "$LOCAL_USER"; }; then
-    echo "[FAIL] Local git identity matches current OS username."
-    FAIL=1
-  fi
-  if [ -n "$LOCAL_FULLNAME" ] && [ "${#LOCAL_FULLNAME}" -ge 3 ] && { printf '%s\n' "$GIT_NAME" | grep -qiF -- "$LOCAL_FULLNAME" || printf '%s\n' "$GIT_EMAIL" | grep -qiF -- "$LOCAL_FULLNAME"; }; then
-    echo "[FAIL] Local git identity matches current OS full name."
-    FAIL=1
+    if [ -n "$LOCAL_USER" ] && [ "${#LOCAL_USER}" -ge 3 ] && { printf '%s\n' "$GIT_NAME" | grep -qiF -- "$LOCAL_USER" || printf '%s\n' "$GIT_EMAIL" | grep -qiF -- "$LOCAL_USER"; }; then
+      echo "[FAIL] Local git identity matches current OS username."
+      FAIL=1
+    fi
+    if [ -n "$LOCAL_FULLNAME" ] && [ "${#LOCAL_FULLNAME}" -ge 3 ] && { printf '%s\n' "$GIT_NAME" | grep -qiF -- "$LOCAL_FULLNAME" || printf '%s\n' "$GIT_EMAIL" | grep -qiF -- "$LOCAL_FULLNAME"; }; then
+      echo "[FAIL] Local git identity matches current OS full name."
+      FAIL=1
+    fi
   fi
 
   # Check no sensitive runtime wallet/key/db/env or OS metadata files are tracked in git
@@ -66,10 +80,12 @@ if git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   fi
 
   # Check remotes do not leak local user
-  REMOTES="$(git -C "$REPO_ROOT" remote -v 2>/dev/null || true)"
-  if [ -n "$REMOTES" ] && [ -n "$LOCAL_USER" ] && [ "${#LOCAL_USER}" -ge 3 ] && printf '%s\n' "$REMOTES" | grep -qiF -- "$LOCAL_USER"; then
-    echo "[FAIL] Git remote URL matches current OS username."
-    FAIL=1
+  if [ "$CI_MODE" -eq 0 ]; then
+    REMOTES="$(git -C "$REPO_ROOT" remote -v 2>/dev/null || true)"
+    if [ -n "$REMOTES" ] && [ -n "$LOCAL_USER" ] && [ "${#LOCAL_USER}" -ge 3 ] && printf '%s\n' "$REMOTES" | grep -qiF -- "$LOCAL_USER"; then
+      echo "[FAIL] Git remote URL matches current OS username."
+      FAIL=1
+    fi
   fi
 
   if git -C "$REPO_ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
@@ -89,7 +105,7 @@ if git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
       FAIL=1
     fi
 
-    if [ -n "$LOCAL_USER" ] && [ "${#LOCAL_USER}" -ge 4 ]; then
+    if [ "$CI_MODE" -eq 0 ] && [ -n "$LOCAL_USER" ] && [ "${#LOCAL_USER}" -ge 4 ]; then
       LEAKED_HISTORY="$(git -C "$REPO_ROOT" log --all --format='%an %ae %cn %ce %s' | grep -iF -- "$LOCAL_USER" || true)"
       if [ -n "$LEAKED_HISTORY" ]; then
         echo "[FAIL] Git commit metadata contains current OS username [REDACTED]."
@@ -125,29 +141,33 @@ add_pat "$REPO_ROOT"
 if [ -n "$LOCAL_USER" ]; then
   add_pat "/Users/$LOCAL_USER"
   add_pat "/home/$LOCAL_USER"
-  add_pat "$LOCAL_USER"
+  if [ "$CI_MODE" -eq 0 ]; then
+    add_pat "$LOCAL_USER"
+  fi
 fi
-add_pat "$LOCAL_FULLNAME"
-add_pat "$LOCAL_HOST"
-add_pat "$LOCAL_HOST_FQDN"
+if [ "$CI_MODE" -eq 0 ]; then
+  add_pat "$LOCAL_FULLNAME"
+  add_pat "$LOCAL_HOST"
+  add_pat "$LOCAL_HOST_FQDN"
 
-# Add every parent path segment above the repository directory (volume name, parent folders)
-PARENT_PATH="$(dirname "$REPO_ROOT")"
-IFS='/' read -r -a PARENT_SEGS <<< "$PARENT_PATH"
-for seg in ${PARENT_SEGS[@]+"${PARENT_SEGS[@]}"}; do
-  case "$seg" in
-    ""|"Users"|"Volumes"|"home"|"root"|"tmp"|"var"|"opt"|"usr"|"src"|"work"|"workspace"|"projects"|"code"|"dev"|"torsor"|"TORSOR") ;;
-    *) add_pat "$seg" ;;
+  # Add every parent path segment above the repository directory (volume name, parent folders)
+  PARENT_PATH="$(dirname "$REPO_ROOT")"
+  IFS='/' read -r -a PARENT_SEGS <<< "$PARENT_PATH"
+  for seg in ${PARENT_SEGS[@]+"${PARENT_SEGS[@]}"}; do
+    case "$seg" in
+      ""|"Users"|"Volumes"|"home"|"root"|"tmp"|"var"|"opt"|"usr"|"src"|"work"|"workspace"|"projects"|"code"|"dev"|"torsor"|"TORSOR") ;;
+      *) add_pat "$seg" ;;
+    esac
+  done
+  case "$REPO_ROOT" in
+    /Volumes/*)
+      VOL_REST="${REPO_ROOT#/Volumes/}"
+      VOL_NAME="${VOL_REST%%/*}"
+      add_pat "/Volumes/$VOL_NAME"
+      add_pat "$VOL_NAME"
+      ;;
   esac
-done
-case "$REPO_ROOT" in
-  /Volumes/*)
-    VOL_REST="${REPO_ROOT#/Volumes/}"
-    VOL_NAME="${VOL_REST%%/*}"
-    add_pat "/Volumes/$VOL_NAME"
-    add_pat "$VOL_NAME"
-    ;;
-esac
+fi
 
 # Dynamically collect host MAC addresses and non-loopback interface IPs (in memory only)
 IFACE_DUMP=""
@@ -248,20 +268,30 @@ fi
 if [ -d "$REPO_ROOT/target/release" ] && command -v strings >/dev/null 2>&1; then
   TMP_STRINGS="$(mktemp "${TMPDIR:-/tmp}/torsor-hygiene-strings.XXXXXX")"
   trap 'rm -f "$TMP_STRINGS"' EXIT
+  BIN_PATTERNS=()
+  for pat in ${PATTERNS[@]+"${PATTERNS[@]}"}; do
+    BIN_PATTERNS+=("$pat")
+  done
+  if [ -n "${CARGO_HOME:-}" ] && [ "${#CARGO_HOME}" -ge 4 ] && [ "$CARGO_HOME" != "/" ]; then
+    BIN_PATTERNS+=("$CARGO_HOME")
+  fi
+  if [ -n "${RUSTUP_HOME:-}" ] && [ "${#RUSTUP_HOME}" -ge 4 ] && [ "$RUSTUP_HOME" != "/" ]; then
+    BIN_PATTERNS+=("$RUSTUP_HOME")
+  fi
   BIN_COUNT=0
   while IFS= read -r bin; do
     [ -x "$bin" ] || continue
     BIN_COUNT=$((BIN_COUNT + 1))
-    strings -a "$bin" > "$TMP_STRINGS" 2>/dev/null || strings "$bin" > "$TMP_STRINGS"
+    strings -a "$bin" > "$TMP_STRINGS" 2>/dev/null || strings - "$bin" > "$TMP_STRINGS" 2>/dev/null || strings "$bin" > "$TMP_STRINGS"
     BIN_NAME="$(basename "$bin")"
-    for pat in ${PATTERNS[@]+"${PATTERNS[@]}"}; do
+    for pat in ${BIN_PATTERNS[@]+"${BIN_PATTERNS[@]}"}; do
       if grep -qiF -- "$pat" "$TMP_STRINGS"; then
         echo "[FAIL] Release binary '$BIN_NAME' contains local machine/path identifier [REDACTED]. Rebuild via ./scripts/build-release.sh or Dockerfile."
         FAIL=1
         break
       fi
     done
-    if grep -qiE '(/users/|/volumes/|/opt/homebrew|/cellar/|c:\\users\\)' "$TMP_STRINGS"; then
+    if grep -qiE '(/users/|/home/|/volumes/|/opt/homebrew|/cellar/|c:\\users\\)' "$TMP_STRINGS"; then
       echo "[FAIL] Release binary '$BIN_NAME' contains local OS/toolchain path strings. Rebuild via ./scripts/build-release.sh or Dockerfile."
       FAIL=1
     fi
@@ -272,7 +302,7 @@ if [ -d "$REPO_ROOT/target/release" ] && command -v strings >/dev/null 2>&1; the
   done < <(find "$REPO_ROOT/target/release" -maxdepth 1 -type f ! -name "*.d" ! -name "*.rlib" ! -name "*.rmeta")
   rm -f "$TMP_STRINGS"
   if [ "$BIN_COUNT" -gt 0 ] && [ "$FAIL" -eq 0 ]; then
-    echo "[OK]   Scanned $BIN_COUNT release binary(ies): zero local paths, user, host, toolchain, MAC, or IP traces."
+    echo "[OK]   Scanned $BIN_COUNT release binary(ies): zero local paths, user, host, toolchain, or MAC traces."
   fi
 fi
 

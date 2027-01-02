@@ -1,0 +1,277 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag_label:
+        description: "Dry-run archive label (does not publish a GitHub Release)"
+        required: false
+        type: string
+        default: "dry-run"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-binaries:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+          - name: macos-arm64
+            os: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Install native build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build path-stripped release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO_ROOT="$(pwd -P)"
+          RUSTC_SYSROOT="$(rustc --print sysroot)"
+          export TZ=UTC
+          export LC_ALL=C
+          export SOURCE_DATE_EPOCH=1704067200
+          export CARGO_INCREMENTAL=0
+
+          SEP=$'\x1f'
+          FLAGS=(
+            "--remap-path-prefix=/usr/local=/toolchain"
+          )
+          if [ -n "${HOME:-}" ] && [ "${HOME}" != "/" ]; then
+            FLAGS+=("--remap-path-prefix=${HOME}=/builder")
+          fi
+          if [ -n "${CARGO_HOME:-}" ] && [ "${CARGO_HOME}" != "/" ]; then
+            FLAGS+=("--remap-path-prefix=${CARGO_HOME}=/cargo-home")
+          fi
+          if [ -n "${RUSTUP_HOME:-}" ] && [ "${RUSTUP_HOME}" != "/" ]; then
+            FLAGS+=("--remap-path-prefix=${RUSTUP_HOME}=/rustup-home")
+          fi
+          FLAGS+=(
+            "--remap-path-prefix=${RUSTC_SYSROOT}=/rust-sysroot"
+            "--remap-path-prefix=${REPO_ROOT}=/torsor"
+            "-C"
+            "strip=symbols"
+            "-C"
+            "debuginfo=0"
+          )
+
+          ENCODED=""
+          for f in "${FLAGS[@]}"; do
+            if [ -z "$ENCODED" ]; then
+              ENCODED="$f"
+            else
+              ENCODED="${ENCODED}${SEP}${f}"
+            fi
+          done
+          unset RUSTFLAGS
+          export CARGO_ENCODED_RUSTFLAGS="$ENCODED"
+
+          cargo build --release --locked --bin torsor-cli
+
+      - name: Verify compiled binary hygiene
+        shell: bash
+        run: ./scripts/check-hygiene.sh --ci
+
+      - name: Package clean release tarball
+        shell: bash
+        env:
+          TARGET_NAME: ${{ matrix.name }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_LABEL: ${{ inputs.tag_label }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            LABEL="$REF_NAME"
+          else
+            LABEL="${INPUT_LABEL:-dry-run}"
+          fi
+          # Strict allowlist preventing path traversal, leading dots/dashes, or overlong labels
+          if ! printf '%s\n' "$LABEL" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'; then
+            echo "Invalid release label format." >&2
+            exit 1
+          fi
+
+          PKG_DIR="torsor-${LABEL}-${TARGET_NAME}"
+          OUT_DIR="release-dist"
+          PORTAL_DST="staging/${PKG_DIR}/apps/web-portal"
+          mkdir -p "$OUT_DIR" "${PORTAL_DST}/lib/noble-hashes"
+
+          cp target/release/torsor-cli "staging/${PKG_DIR}/torsor-cli"
+          chmod 755 "staging/${PKG_DIR}/torsor-cli"
+          cp README.md "staging/${PKG_DIR}/README.md"
+
+          # Explicit 11-file portal allowlist matching torsor-gateway's static asset allowlist
+          for rel in \
+            index.html \
+            styles.css \
+            app.js \
+            argon2.worker.js \
+            lib/noble-hashes/argon2.js \
+            lib/noble-hashes/blake2.js \
+            lib/noble-hashes/_blake.js \
+            lib/noble-hashes/_md.js \
+            lib/noble-hashes/_u64.js \
+            lib/noble-hashes/utils.js \
+            lib/noble-hashes/crypto.js; do
+            cp "apps/web-portal/${rel}" "${PORTAL_DST}/${rel}"
+          done
+
+          export COPYFILE_DISABLE=1
+          export TZ=UTC
+          export LC_ALL=C
+
+          ARCHIVE="${OUT_DIR}/${PKG_DIR}.tar.gz"
+          if tar --version 2>&1 | grep -qi 'GNU tar'; then
+            tar \
+              --sort=name \
+              --no-xattrs \
+              --owner=0 --group=0 --numeric-owner \
+              --mtime='@1704067200' \
+              -C staging \
+              -cf - "$PKG_DIR" | gzip -n > "$ARCHIVE"
+          else
+            BSD_EXTRA=()
+            if tar --no-xattrs -cf /dev/null -T /dev/null 2>/dev/null; then
+              BSD_EXTRA+=(--no-xattrs)
+            fi
+            if tar --no-mac-metadata -cf /dev/null -T /dev/null 2>/dev/null; then
+              BSD_EXTRA+=(--no-mac-metadata)
+            fi
+            tar ${BSD_EXTRA[@]+"${BSD_EXTRA[@]}"} \
+              --uid 0 --gid 0 --uname "" --gname "" \
+              -C staging \
+              -cf - "$PKG_DIR" | gzip -n > "$ARCHIVE"
+          fi
+
+          # Post-pack hygiene verification (zero OS metadata, sensitive files, or PAX xattr headers)
+          BAD_ENTRIES="$(tar -tzf "$ARCHIVE" | grep -E '(\.DS_Store|/\._|\.AppleDouble|Thumbs\.db|/\.git/|wallet\.json|\.wallet|\.seed|\.mnemonic|\.redb|\.db($|-wal$|-shm$)|\.sqlite|\.pem$|\.key$|/\.env|/node_modules/)' || true)"
+          if [ -n "$BAD_ENTRIES" ]; then
+            echo "[FAIL] Unexpected entries in binary archive:" >&2
+            echo "$BAD_ENTRIES" >&2
+            exit 1
+          fi
+          XATTR_HITS="$(gzip -dc "$ARCHIVE" | grep -aEo '[0-9]+ (LIBARCHIVE|SCHILY)\.xattr\.[A-Za-z0-9._-]+=' || true)"
+          if [ -n "$XATTR_HITS" ]; then
+            echo "[FAIL] Extended attribute (xattr) headers found inside binary archive!" >&2
+            exit 1
+          fi
+
+          ls -lh "$ARCHIVE"
+
+      - name: Upload binary archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bin-${{ matrix.name }}
+          path: release-dist/*.tar.gz
+          if-no-files-found: error
+
+  build-source:
+    name: Export clean source archive
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Export anonymous source tarball
+        run: ./scripts/export-clean-source.sh --ci
+
+      - name: Upload source archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: source-archive
+          path: dist/torsor-source-clean.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-binaries, build-source]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum *.tar.gz | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create immutable GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s\n' "$RELEASE_TAG" | grep -Eq '^v[0-9][A-Za-z0-9._-]{0,62}$'; then
+            echo "Refusing invalid release tag format." >&2
+            exit 1
+          fi
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release ${RELEASE_TAG} already exists; refusing to overwrite published release assets." >&2
+            exit 1
+          fi
+
+          PRERELEASE_ARGS=()
+          if printf '%s\n' "$RELEASE_TAG" | grep -q -- '-'; then
+            PRERELEASE_ARGS+=(--prerelease)
+          fi
+
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "$NOTES_FILE"' EXIT
+          {
+            echo "## Torsor ${RELEASE_TAG}"
+            echo ""
+            echo "Pre-compiled, path-stripped \`torsor-cli\` binaries (bundled with \`apps/web-portal\`) and clean anonymous source archive."
+            echo ""
+            echo "### Verification (\`SHA256SUMS.txt\`)"
+            echo '```text'
+            cat release-assets/SHA256SUMS.txt
+            echo '```'
+            echo ""
+            echo "### Coordinates"
+            echo "- Mining guide (EN / FR): https://torsordev.github.io/torsor/"
+            echo "- Built-in Testnet Tor v3 seed: \`e2pw5n65ukxqtb7r3atjidqywypzmitj6vx47irer7iyex4zzxjiv7qd.onion:18444\`"
+          } > "$NOTES_FILE"
+
+          gh release create "$RELEASE_TAG" release-assets/* \
+            --repo "$GH_REPO" \
+            --title "Torsor ${RELEASE_TAG}" \
+            --notes-file "$NOTES_FILE" \
+            "${PRERELEASE_ARGS[@]}"

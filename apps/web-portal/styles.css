@@ -166,6 +166,16 @@ body {
   font-weight: 600;
 }
 
+.pill-sync {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+}
+
+.pill-sync[hidden] {
+  display: none;
+}
+
 .security-banner {
   margin: 1rem clamp(1rem, 3vw, 2.25rem) 0;
   padding: 0.75rem 1rem;
