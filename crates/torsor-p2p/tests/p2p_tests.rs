@@ -575,7 +575,8 @@ async fn multi_batch_ibd_100_blocks_and_deep_reorg_over_32_blocks() {
         .await
         .unwrap();
     for _ in 0..300 {
-        if eng_sync.lock().unwrap().chain.tip_info().unwrap().1 >= 100 {
+        let tip = eng_sync.lock().unwrap().chain.tip_info().unwrap();
+        if tip.1 >= 100 && tip.0 == seed_tip && !node_sync.is_syncing() {
             break;
         }
         sleep(Duration::from_millis(50)).await;
@@ -615,7 +616,8 @@ async fn multi_batch_ibd_100_blocks_and_deep_reorg_over_32_blocks() {
         .await
         .unwrap();
     for _ in 0..300 {
-        if eng_fork.lock().unwrap().chain.tip_info().unwrap().0 == seed_tip {
+        let tip = eng_fork.lock().unwrap().chain.tip_info().unwrap();
+        if tip.0 == seed_tip && !node_fork.is_syncing() {
             break;
         }
         sleep(Duration::from_millis(50)).await;
