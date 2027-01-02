@@ -6,7 +6,7 @@
       page_title: "Mine Torsor (TORS) — Post-Quantum PoW Testnet Guide",
       skip_link: "Skip to main content",
       nav_repo: "Source code",
-      nav_release: "v0.1.1-testnet",
+      nav_release: "v0.1.2-testnet",
       nav_pool: "Pool RPC",
       hero_status: "Public Testnet active — Mainnet not launched yet (0% premine)",
       hero_title: "Mine a post-quantum Bitcoin-style chain from your CPU",
@@ -19,7 +19,7 @@
       tab_expert_sub: "Consensus specs, benchmarks, Pool RPC, VPS",
       facts_title: "Testnet coordinates",
       fact_seed: "Built-in Tor v3 Seed (auto-dialed)",
-      fact_sha: "v0.1.1-testnet source archive SHA-256",
+      fact_sha: "v0.1.2-testnet source archive SHA-256",
       fact_supply: "Monetary rules",
       fact_supply_val: "21,000,000 TORS cap, 50 TORS/block, 100-block maturity, 0% premine",
       fact_notice: "Testnet disclaimer",
@@ -53,6 +53,8 @@
       noob_step2_title: "Step 2: Download and compile torsor-cli",
       noob_step2_desc:
         "Clone the public repository and compile the release binary. The first build takes 1 to 3 minutes while Rust compiles every cryptographic library from source.",
+      noob_precompiled_note:
+        "On Linux (x86_64 or aarch64), you can also download pre-compiled binaries + SHA256SUMS.txt directly from the v0.1.2-testnet GitHub Release.",
       noob_step3_title: "Step 3: Create your encrypted wallet and receiving address",
       noob_step3_desc:
         "Replace ChooseATestPassword with your own password. The first command creates an encrypted local wallet file and prints 24 recovery words; the second prints your public ttors1... payout address.",
@@ -137,7 +139,7 @@
       page_title: "Miner Torsor (TORS) — Guide Testnet Post-Quantique",
       skip_link: "Aller au contenu principal",
       nav_repo: "Code source",
-      nav_release: "v0.1.1-testnet",
+      nav_release: "v0.1.2-testnet",
       nav_pool: "RPC Pool",
       hero_status: "Testnet public actif — Mainnet non lancé (0 % pré-minage)",
       hero_title: "Minez une blockchain post-quantique façon Bitcoin depuis votre CPU",
@@ -150,7 +152,7 @@
       tab_expert_sub: "Specs consensus, benchmarks, Pool RPC, VPS",
       facts_title: "Coordonnées du Testnet",
       fact_seed: "Seed Tor v3 intégré (connexion auto)",
-      fact_sha: "SHA-256 de l'archive source v0.1.1-testnet",
+      fact_sha: "SHA-256 de l'archive source v0.1.2-testnet",
       fact_supply: "Règles monétaires",
       fact_supply_val: "21 000 000 TORS max, 50 TORS/bloc, maturité 100 blocs, 0 % pré-minage",
       fact_notice: "Avertissement Testnet",
@@ -184,6 +186,8 @@
       noob_step2_title: "Étape 2 : Télécharger et compiler torsor-cli",
       noob_step2_desc:
         "Clonez le dépôt public et compilez le binaire optimisé. La première compilation prend 1 à 3 minutes pendant que Rust assemble chaque bibliothèque cryptographique depuis les sources.",
+      noob_precompiled_note:
+        "Sur Linux (x86_64 ou aarch64), vous pouvez aussi télécharger directement les binaires précompilés + SHA256SUMS.txt sur la Release GitHub v0.1.2-testnet.",
       noob_step3_title: "Étape 3 : Créer votre portefeuille chiffré et votre adresse",
       noob_step3_desc:
         "Remplacez ChooseATestPassword par votre propre mot de passe. La première commande crée un portefeuille chiffré local et affiche 24 mots de récupération ; la seconde génère votre adresse publique ttors1....",
