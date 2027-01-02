@@ -30,8 +30,6 @@ jobs:
             os: ubuntu-latest
           - name: linux-aarch64
             os: ubuntu-24.04-arm
-          - name: macos-arm64
-            os: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -258,7 +256,7 @@ jobs:
           {
             echo "## Torsor ${RELEASE_TAG}"
             echo ""
-            echo "Pre-compiled, path-stripped \`torsor-cli\` binaries (bundled with \`apps/web-portal\`) and clean anonymous source archive."
+            echo "Pre-compiled, path-stripped Linux (\`x86_64\` & \`aarch64\`) \`torsor-cli\` binaries (bundled with \`apps/web-portal\`) and clean anonymous source archive. macOS users build from source in ~60s via \`cargo build --release --locked --bin torsor-cli\`."
             echo ""
             echo "### Verification (\`SHA256SUMS.txt\`)"
             echo '```text'
